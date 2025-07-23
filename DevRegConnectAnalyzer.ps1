@@ -24,8 +24,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 .NOTES
-	Name: DevRegConnectAnalyzer.ps1
-	Requires: PowerShell 5.1
+    Name: DevRegConnectAnalyzer.ps1
+    Requires: PowerShell 5.1
     Major Release History:
         8/2/2024- 1.0 Initial Release
         8/9/2024- 1.01 Added error handling for connection attempts.
@@ -34,6 +34,7 @@ SOFTWARE.
         4/25/2025 - 1.07 Added additional error handling for connection attempts and added additional endpoint for commercial tenants.
         4/30/2025 - 1.08 Removed a bad timeout exception catch block that was causing the script to fail when it should have continued. 
                     Added a check for a required component script to be present in the same directory as this script.
+        7/23/2025 - 1.09 Major refactoring for improved error handling, resource management, and logging optimization.
 
 .SYNOPSIS
 Automates the process for checking device registration and Windows Hello for Business connectivity to Entra. Its a best effort attempt to check everything from IP
@@ -44,19 +45,82 @@ This information is useful to help troubleshoot connectivity to various Microsof
 This utility will check connectivity and TLS encryption to the required endpoints to help provide insight into connectivity related issues with Device Registration
 and Windows Hello for Business issues.
 
+.PARAMETER TenantDomain
+Specify the tenant domain to override automatic detection
+
+.PARAMETER ConnectionTimeout
+Connection timeout in milliseconds (default: 5000)
+
+.PARAMETER Port
+Port to test connectivity on (default: 443)
+
+.PARAMETER SkipWindowsHello
+Skip Windows Hello for Business endpoint testing
 
 .EXAMPLE
 PowerShell as an Administrator: .\DevRegConnectAnalyzer.ps1
 
+.EXAMPLE
+PowerShell as an Administrator: .\DevRegConnectAnalyzer.ps1 -TenantDomain "contoso.onmicrosoft.com" -ConnectionTimeout 10000
+
+.EXAMPLE
+PowerShell as an Administrator: .\DevRegConnectAnalyzer.ps1 -SkipWindowsHello
+
 #>
+
+[CmdletBinding()]
+param(
+    [string]$TenantDomain,
+    [ValidateRange(1000, 30000)]
+    [int]$ConnectionTimeout = 5000,
+    [ValidateRange(1, 65535)]
+    [int]$Port = 443,
+    [switch]$SkipWindowsHello,
+    [string]$LogPath = (Get-Location)
+)
+
 #Requires -RunAsAdministrator
 $Global:ProgressPreference = 'SilentlyContinue'
-$Logname = 'DevRegConnectivity.log'
-# Special thanks to EE Matt Byrd for the Write-Log function
+$Script:Logname = 'DevRegConnectivity.log'
+
+function Write-LogEx {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Message,
+        
+        [Parameter(Mandatory)]
+        [string]$LogName,
+        
+        [ValidateSet('Info', 'Warning', 'Error', 'Success', 'Failure')]
+        [string]$Level = 'Info',
+        
+        [switch]$ToScreen,
+        [switch]$ToScreenOnly
+    )
+    
+    $TimeStamp = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $LogEntry = "[$TimeStamp] [$Level] $Message"
+    
+    if (-not $ToScreenOnly) {
+        $LogFilePath = Join-Path $LogPath $LogName
+        $LogEntry | Out-File -FilePath $LogFilePath -Append -Confirm:$false
+    }
+    
+    if ($ToScreen -or $ToScreenOnly) {
+        switch ($Level) {
+            'Success' { Write-Host $Message -ForegroundColor Green }
+            'Failure' { Write-Host $Message -ForegroundColor Red }
+            'Warning' { Write-Host $Message -ForegroundColor Yellow }
+            'Error'   { Write-Host $Message -ForegroundColor Red }
+            default   { Write-Host $Message }
+        }
+    }
+}
+
 function Write-Log {
-    [cmdletbinding()]
-    param
-    (
+    [CmdletBinding()]
+    param(
         [Parameter(Mandatory = $true)]
         [string]$String,
 
@@ -64,548 +128,949 @@ function Write-Log {
         [string]$Name,
 
         [switch]$OutHost,
-
         [switch]$OpenLog
-
     )
 
     begin {
-        # Get our log file path
-        $Path = Get-Location
-        $LogFile = Join-Path $Path $Name
+        $LogFile = Join-Path $LogPath $Name
         if ($OpenLog) {
             Notepad.exe $LogFile
             exit
         }
     }
     process {
+        $date = Get-Date -Format G
+        $logstring = "[$date] - $String"
 
-        # Get the current date
-        [string]$date = Get-Date -Format G
-
-        # Build output string
-        [string]$logstring = ( "[" + $date + "] - " + $string)
-
-        # Write everything to our log file and the screen
         $logstring | Out-File -FilePath $LogFile -Append -Confirm:$false
-        if ($OutHost) { Write-Host $logstring }
-        else { Write-Verbose  $logstring }
-    }
-}
-
-# Endpoints used for Device Registration and Windows Hello for Business (commercial tenants)
-# Documented required endpoints for Hybrid Join: https://learn.microsoft.com/en-us/entra/identity/devices/how-to-hybrid-join#network-connectivity-requirements
-$CommercialEndpoints = 'login.microsoftonline.com', 'device.login.microsoftonline.com', 'enterpriseregistration.windows.net', 'autologon.microsoftazuread-sso.com'
-$WindowsHelloEndpoints = 'account.live.com', 'aadcdn.msftauth.net', 'aadcdn.msauth.net'
-
-# Endpoints used for Device Registration and Windows Hello for Business (Gov tenants)
-$GovEndpoints = 'login.microsoftonline.us', 'device.login.microsoftonline.us', 'enterpriseregistration.microsoftonline.us'
-$GovWindowsHelloEndpoints = 'fp-afd.azurefd.us', 'account.live.com', 'acctcdn.msauth.net', 'aadcdn.msauthimages.us'
-
-# Hashtable used to store endpoints and retrieved IP addresses.
-$IPHashtable = @{}
-
-# Hashtable for adding IPs that were found with closed ports.
-$Portsclosed = @{}
-
-# Create a schedule task to run the Test Connectivity function under SYSTEM context.
-function Set-Task {
-    $Path = Get-Location
-    $FilePath = $Path.Path
-    $TaskName = 'DevRegConnectivity'
-    $Filedetails = "$($FilePath)\ServiceDevRegConAnalyzer.ps1"
-    $PowerShell = "Powershell -ExecutionPolicy Bypass -File "
-    $Output = $PowerShell + '"' + "$($Filedetails)" + '"'
-    $Output | Out-File .\run.bat -Encoding ascii
-    $Taskaction = New-ScheduledTaskAction -Execute "$($FilePath)\run.bat" -WorkingDirectory $($FilePath)
-    $Principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-    Register-ScheduledTask $TaskName -Action $Taskaction -Principal $Principal
-
-
-    Start-ScheduledTask $TaskName
-    $Taskdetails = Get-ScheduledTask -TaskName $TaskName
-    Write-Log -string "Task Details: $Taskdetails" -Name $Logname -OutHost
-    Write-Log -string "Task status: $($TaskDetails.state)" -name $logname -OutHost
-
-    # Checking Scheduled task to make sure its running and to not remove it before its finished.
-    while (($Taskdetails | Get-ScheduledTaskInfo).LastTaskResult -eq 267009) {
-        Write-Log -String "Task $($TaskName) is currently running, going to sleep for 15 seconds" -Name $Logname -OutHost
-        Start-Sleep -Seconds 15
-    }
-    # Cleanup task scheduler and remove batch file.
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-    Write-Host ""
-    Remove-Item .\run.bat
-    Write-Log -String "Script Completed, removed scheduled task from task scheduler" -Name $Logname -OutHost
-
-    # Add generated logs to an archive file.
-    Get-ChildItem -Path $FilePath | Where-Object { ($_.Extension -like "*.log") -or ($_.Extension -like "*.json") } | Compress-Archive -DestinationPath "$($FilePath)\DevRegLogs.zip" -Update
-}
-
-# Check for other script, and stop if not found.
-if (-not (Test-Path -Path .\ServiceDevRegConAnalyzer.ps1)) {
-    Write-Log -String "Required component script not found, please make sure you are running this script from the same directory as ServiceDevRegConAnalyzer.ps1" -Name $Logname -OutHost
-    Write-Log -String "Exiting script..." -Name $Logname -OutHost
-    Write-Error "Please run script from the same directory as ServiceDevRegConAnalyzer.ps1" -ErrorAction Stop
-    exit
-}
-else {
-    Write-Log -String "Required component script found, continuing..." -Name $Logname -OutHost
-}
-
-# Get Environmental data about the host system, user and domain.
-Write-Log -String "Checking if machine is on-prem domain joined" -Name $Logname -OutHost
-try {
-    $Domainjoined = [System.DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain()
-}
-catch {
-    Write-Log -String "Exception encountered $($_.Exception.Message)" -Name $Logname -OutHost
-}
-Write-Log -String "Retrieving system environmental details" -Name $Logname -OutHost
-$User = $env:USERNAME
-$Tenantdomain = $env:USERDNSDOMAIN
-$UserUPN = "$env:USERNAME@$env:USERDNSDOMAIN"
-Write-Log -String "User UPN: $UserUPN" -Name $Logname -OutHost
-Write-Log -String "User who executed script: $User" -Name $Logname -OutHost
-Write-Log -String "Tenant domain: $TenantDomain" -Name $Logname -OutHost
-if ($null -ne $Domainjoined) { $Joined = $true } else { $Joined = $false }
-Write-Log -String "Client is Domain joined: $Joined" -Name $Logname -OutHost
-$DomainName = $Domainjoined.Name
-Write-Log -String "Host joined Domain Name: $DomainName" -Name $Logname -OutHost
-$Hostname = ([System.Net.Dns]::GetHostByName(($env:COMPUTERNAME))).Hostname
-Write-Log -String "Client hostname: $Hostname" -Name $Logname -OutHost
-Write-Log -string "Retrieving Host details..." -Name $Logname -OutHost
-$OS = Get-WmiObject win32_operatingsystem | Select-Object Caption, OSArchitecture, Version, BuildNumber
-$ConnectionInfo = Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -ne $null -and $_.NetAdapter.Status -ne "Disconnected" }
-$Interface = $ConnectionInfo.InterfaceAlias
-$LocalIP = $ConnectionInfo.IPv4Address.IPAddress
-$DefaultGateway = $ConnectionInfo.IPv4DefaultGateway.NextHop
-$DNSServer = $ConnectionInfo.DNSServer.ServerAddresses
-$VPNCheck = Get-VpnConnection | Where-Object { $_.ConnectionStatus -ne "Disconnected" }
-$VPNName = $VPNCheck.Name
-#Get possible WAN IP Address (VPN or VPN with split tunnel, and or multiple WANs could provide false positive results)
-#try {
-#$WAN = Invoke-RestMethod -Method Get "https://checkip.azurewebsites.net"
-#$WANIP = $WAN.html.body -split ":"
-#}
-#catch {
-#Write-Log -String "Exception encountered: $($_.Exception.Message)" -Name $Logname -OutHost
-#Write-Error "Encountered an exception attempting to retrieve WAN IP information see log for details" -ErrorAction Continue
-#}
-
-try {
-    $WAN = Invoke-RestMethod -Method Get https://checkip.info/json -TimeoutSec 10
-}
-catch [System.TimeoutException] {
-    Write-Log -String "Timeout exception attempting to retrieve WAN IP information" -Name $Logname -OutHost
-}
-catch {
-    Write-Log -String "Exception encountered: $($_.Exception.Message)" -Name $Logname -OutHost
-    Write-Error "Encountered an exception attempting to retrieve WAN IP information see log for details" -ErrorAction Continue
-}
-
-$WANIP = $WAN.IP
-
-Write-Log -String "Host Operating System: $($OS.caption)" -Name $Logname -OutHost
-Write-Log -string "Host Operating System Architecture: $($OS.OSArchitecture)" -Name $Logname -OutHost
-Write-Log -String "Host Operating System Version: $($OS.Version)" -Name $Logname -OutHost
-Write-Log -String "Host Operating System Build Number: $($OS.BuildNumber)" -Name $Logname -OutHost
-Write-Log -string "Host connected interface: $Interface" -Name $Logname -OutHost
-Write-Log -String "Host IP Address: $LocalIP" -Name $Logname -OutHost
-Write-Log -String "Host Default Gateway IP: $DefaultGateway" -Name $Logname -OutHost
-Write-Log -String "Host Configured DNS server(s) $DNSServer" -Name $Logname -OutHost
-Write-Log -String "Host WAN IP: $WANIP" -Name $Logname -OutHost
-Write-Log -String "WAN Hostname: $($WAN.hostname)" -Name $Logname -OutHost
-Write-Log -String "WAN City: $($WAN.city)" -Name $Logname -OutHost
-Write-Log -String "WAN Region: $($WAN.region)" -Name $Logname -OutHost
-Write-Log -String "WAN Country: $($WAN.country)" -Name $Logname -OutHost
-Write-Log -String "WAN ASN: $($WAN.asn)" -Name $Logname -OutHost
-Write-Log -String "Host VPN connection status: $($VPNCheck.ConnectionStatus)" -Name $Logname -OutHost
-Write-Log -String "Host VPN Name: $VPNName" -Name $Logname -OutHost
-
-
-#Get local Firewall configuration information
-$PublicFirewall = Get-NetFirewallProfile -Name Public
-$PrivateFirewall = Get-NetFirewallProfile -Name Private
-$DomainFirewall = Get-NetFirewallProfile -Name Domain
-
-Write-Log -String "Public Firewall Enabled: $($PublicFirewall.Enabled)" -Name $Logname -OutHost
-Write-Log -String "Pirvate Firewall Enabled: $($PrivateFirewall.Enabled)" -Name $Logname -OutHost
-Write-Log -String "Domain Firewall Enabled: $($DomainFirewall.Enabled)" -Name $Logname -OutHost
-
-# Retrieve device registration status information. 
-Write-log -String "Retrieving DSRegcmd /status information and logging to a separate log file" -Name $Logname
-$DSReg = dsregcmd.exe /Status
-$DSReg | Out-File .\dsregcmd.log
-$IPconfig = ipconfig.exe /all
-$IPconfig | Out-File .\IPconfig.log
-
-# Retrieve USGov endpoint DNS records.
-function Get-USGov {
-    $USGovTenantUrl = "https://login.microsoftonline.us/getuserrealm.srf?json=1&login=$TenantDomain"
-    $USGovHRD = Invoke-RestMethod -Method Get -Uri $USGovTenantUrl
-    $USGovDomain = $USGovHRD.NameSpaceType
-    $USGovIDP = $USGovHRD.AuthURL
-    Write-Log -String "USGov Domain: $USGovDomain" -Name $Logname -OutHost
-    Write-Log -String "USGov IDP Url: $USGovIDP" -Name $Logname -OutHost
-
-    foreach ($Endpoint in $GovEndpoints) {
-
-        try {
-            # Log successful retrieval of USGov Endpoint IP's.
-            $DNS = Resolve-DnsName -Name $Endpoint | Select-Object IPAddress | Where-Object { $null -ne $_.IPAddress }
-            Write-Host ""
-            Write-Host "$Endpoint resolved successfully" -ForegroundColor Green
-            Write-Log -String "$Endpoint resolved successfully" -Name $Logname
-            Write-Log -String "$(($DNS.IPAddress).count) IP(s) returned for $Endpoint" -Name $Logname -OutHost
-            Write-Log -String "$($DNS.IPAddress)" -Name $Logname -OutHost
-            $IPHashtable.Add($Endpoint, $DNS.IPAddress)        
+        if ($OutHost) { 
+            Write-Host $logstring 
         }
-        catch {
-            # Log failures and stop script because if we cannot retrieve the DNS records no point to continuing.
-            Write-Log -String "Unable to resolve DNS for $Endpoint" -Name $Logname -OutHost
-            Write-Host "Unable to resolve hostname $Endpoint, check DNS to confirm it is working correctly" -ForegroundColor Red
-            Write-Host "Unable to continue to analyze connectivity, please resolve DNS resolution issue" -ErrorAction Stop
-        }       
-    }
-    Write-Log -String "Checking DNS resolution for US Government Windows Hello for Business endpoints" -Name $Logname -OutHost
-    foreach ($WHGEndpoint in $GovWindowsHelloEndpoints) {
-        try {
-            # Log successful retrieval of USGov Windows Hello for Business endpoints.
-            $WHGDNS = Resolve-DnsName -Name $WHGEndpoint | Select-Object IPAddress | Where-Object { $null -ne $_.IPAddress }
-            Write-Host ""
-            Write-Host "$Endpoint resolved successfully" -ForegroundColor Green
-            Write-Log -String "$WHGEndpoint resolved successfully" -Name $Logname -OutHost
-            Write-Log -String "$(($WHGDNS.IPAddress).count) IP(s) returned for $WHGEndpoint" -Name $Logname -OutHost
-            $IPHashtable.Add($WHGEndpoint, $WHGDNS.IPAddress)
-            Write-Host ""
-            Write-Host "$WHGEndpoint resolved successfully" -ForegroundColor Green             
-        }
-        catch {
-            # Log failures and silently continue as Windows Hello for Business may not always be used in a USGov tenant.
-            Write-Log -String "Unable to resolve DNS for $WHGEndpoint" -Name $Logname -OutHost
-            Write-Host ""
-            Write-Host "Unable to resolve hostname $WHGEndpoint, check DNS to confirm it is working correctly" -ForegroundColor Red
-            Write-Host "Unable to continue to analyze connectivity, please resolve DNS resolution issue" -ErrorAction SilentlyContinue
-        }
-
-    }
-    # Write each endpoint and each IP Address resolved for that endpoint to the log.
-    foreach ($HashEndpoint in $IPHashtable.Keys) {
-        Write-Log -String "Endpoint: $HashEndpoint" -Name $Logname -OutHost
-        foreach ($IPaddress in $IPHashtable[$HashEndpoint]) {
-            Write-Log -String "IP: $IPaddress" -Name $Logname -OutHost
+        else { 
+            Write-Verbose $logstring 
         }
     }
-    # Write to log that the function completed and inform which function is next.
-    Write-Log -String "Completed function Get-USGov, calling next fuction to test Connectivity" -Name $Logname; Test-Connectivity -OutHost
 }
+
+function Resolve-EndpointSafely {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Endpoint,
+        
+        [Parameter(Mandatory)]
+        [string]$LogName,
+        
+        [switch]$Critical
+    )
     
-# Function to retrieve Commercial endpoint DNS records.
-function Get-Commercial {
-
-    foreach ($Endpoint in $CommercialEndpoints) {
-
-        try {
-            # Log successful retrieval of Commercial Endpoint IP's.
-            $DNS = Resolve-DnsName -Name $Endpoint | Select-Object IPAddress | Where-Object { $null -ne $_.IPAddress }
-            Write-Host ""
-            Write-Host "$Endpoint resolved successfully" -ForegroundColor Green 
-            Write-Log -String "$Endpoint resolved successfully" -Name $Logname
-            Write-Log -String "$(($DNS.IPAddress).count) IP(s) returned for $Endpoint" -Name $Logname -OutHost
-            $IPHashtable.Add($Endpoint, $DNS.IPAddress)
-                
-        }
-        catch {
-            # Log failures and stop script because if we cannot retrieve the DNS records no point to continuing.
-            Write-Host ""
-            Write-Log -String "Unable to resolve DNS for $Endpoint" -Name $Logname -OutHost
-            Write-Host "Unable to resolve hostname $Endpoint, check DNS to confirm it is working correctly" -ForegroundColor Red
-            Write-Host "Unable to continue to analyze connectivity, please resolve DNS resolution issue" -ErrorAction Stop
-        }
-    }
-    # Check Windows Hello for Business Endpoints for DNS resolution.
-    Write-Log -String "Checking DNS resolution for Commercial Windows Hello for Business endpoints" -Name $Logname -OutHost
-    foreach ($WHCEndpoint in $WindowsHelloEndpoints) {
-        try {
-            $WHDNS = Resolve-DnsName -Name $WHCEndpoint | Select-Object IPAddress | Where-Object { $null -ne $_.IPAddress }
-            Write-Host ""
-            Write-Host "$WHCEndpoint resolved successfully" -ForegroundColor Green  
-            Write-Log -String "$WHCEndpoint resolved successfully" -Name $Logname
-            Write-Log -String "$(($WHDNS.IPAddress).count) IP(s) returned for $WHCEndpoint" -Name $Logname -OutHost
-            $IPHashtable.Add($WHCEndpoint, $WHDNS.IPAddress)   
-        }
-        catch {
-            # Log failures and silently continue as Windows Hello for Business may not always be used in a Commercial tenant.
-            Write-Host ""
-            Write-Log -String "Unable to resolve DNS for $WHCEndpoint" -Name $Logname -OutHost
-            Write-Host "Unable to resolve hostname $WHCEndpoint, check DNS to confirm it is working correctly" -ForegroundColor Red
-            Write-Host "Unable to continue to analyze connectivity, please resolve DNS resolution issue" -ErrorAction SilentlyContinue
-        }
-
-    }
-    # Write each endpoint and each IP Address resolved for that endpoint to the log.
-    foreach ($HashEndpoint in $IPHashtable.Keys) {
-        Write-Log -String "Endpoint: $HashEndpoint" -Name $Logname -OutHost
-        foreach ($IPaddress in $IPHashtable[$HashEndpoint]) {
-            Write-Log -String "IP: $IPaddress" -Name $Logname -OutHost
-        }
-    }
-    # Write to log that the function completed and inform which function is next.
-    Write-Log -String "Completed function Get-Commercial, calling next fuction to test Connectivity" -Name $Logname; Test-Connectivity
-
-}
-
-# Function to retrieve tenant details
-# Special Thanks to Rosalio Diera for the base code and idea.
-function Get-TenantInfo {
-    # Temporary Array used for storing Tenant specific endpoints to add them for DNS lookup later.
-    $TempArray = @()
-
-    Write-Log -String "Retrieving Tenant Information..." -Name $Logname -OutHost
-    # Checking the openid-configuration to pull information from.
-    $url = "https://login.windows.net/$TenantDomain/.well-known/openid-configuration"
     try {
-        $TenantInfo = Invoke-RestMethod -Method Get -Uri $url -TimeoutSec 10
+        # Get DNS records and filter for A records only to avoid property errors
+        $DNSRecords = Resolve-DnsName -Name $Endpoint -Type A -ErrorAction Stop
+        
+        # Extract IP addresses from A records
+        $DNS = $DNSRecords | Where-Object { $_.Type -eq 'A' } | 
+               ForEach-Object { $_.IPAddress } |
+               Where-Object { $_ -match '^\d+\.\d+\.\d+\.\d+$' }
+        
+        if ($DNS.Count -gt 0) {
+            # Cleaner screen output - just show the endpoint and count
+            Write-LogEx -Message "  [+] $Endpoint ($($DNS.Count) IPs)" -LogName $LogName -Level 'Success' -ToScreenOnly
+            # Detailed info goes to log
+            Write-Log -String "$Endpoint resolved successfully ($($DNS.Count) IPs): $($DNS -join ', ')" -Name $LogName
+            return $DNS
+        }
+        else {
+            throw "No valid IP addresses returned"
+        }
     }
     catch {
-        Write-Log -String "$($_.Exception.Message)" -Name $Logname -OutHost
-        Write-Log -String "Trying alternative method to retrieve Tenant details. Prompting user for domain..." -Name $Logname -OutHost
-        try {
-            $TenantDomain = Read-Host -Prompt "Enter Entra domain. Example - YourDomain.onmicrosoft.com"
-            $url = "https://login.windows.net/$TenantDomain/.well-known/openid-configuration"
-            $TenantInfo = Invoke-RestMethod -Method Get -Uri $url -TimeoutSec 10
+        $ErrorMsg = "Unable to resolve DNS for $Endpoint : $($_.Exception.Message)"
+        Write-LogEx -Message "  [-] $Endpoint - DNS resolution failed" -LogName $LogName -Level 'Error' -ToScreenOnly
+        Write-Log -String $ErrorMsg -Name $LogName -OutHost
+        
+        if ($Critical) {
+            Write-Error "Critical DNS resolution failure for $Endpoint" -ErrorAction Stop
         }
-        catch [System.TimeoutException]
-        { Write-Log -String "Timed out retrieving Tenant details, Check and make sure that login.windows.net is reachable" -Name $Logname -OutHost }
-        catch {
-            Write-Log -String "$($_.Exception.Message)" -Name $Logname -OutHost
-            Write-Error "Encountered an exception attempting to retrieve tenant information, see log for details" -ErrorAction Stop
+        return $null
+    }
+}
+
+function Test-TLSConnection {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Endpoint,
+        
+        [Parameter(Mandatory)]
+        [string]$IPAddress,
+        
+        [Parameter(Mandatory)]
+        [int]$Port,
+        
+        [Parameter(Mandatory)]
+        [string]$Protocol,
+        
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    $SocketClient = $null
+    $Stream = $null
+    $SecureChannel = $null
+    
+    try {
+        $SocketClient = New-Object System.Net.Sockets.Socket([System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp)
+        $SocketClient.Connect($IPAddress, $Port)
+        
+        $Stream = New-Object System.Net.Sockets.NetworkStream($SocketClient, $true)
+        $SecureChannel = New-Object System.Net.Security.SslStream($Stream, $true)
+        $SecureChannel.AuthenticateAsClient($Endpoint, $null, $Protocol, $false)
+        
+        $Certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]$SecureChannel.RemoteCertificate
+        $ConnectedCipher = [System.Security.Authentication.CipherAlgorithmType]$SecureChannel.CipherAlgorithm
+        
+        # SSL Inspection Detection
+        $SSLInspectionIndicators = @()
+        $ExpectedIssuers = @(
+            "Microsoft Corporation", "DigiCert", "GlobalSign", "Entrust", "Sectigo", 
+            "Let's Encrypt", "Amazon", "GoDaddy", "Symantec", "VeriSign", "Thawte"
+        )
+        
+        # Check for common SSL inspection indicators
+        if ($Certificate.Issuer -match "Zscaler|BlueCoat|Forcepoint|Palo Alto|SonicWall|Fortinet|Check Point|McAfee|Symantec ProxySG|Cisco|Barracuda") {
+            $SSLInspectionIndicators += "Corporate SSL inspection device detected in certificate chain"
         }
         
+        if ($Certificate.Subject -notmatch $Endpoint -and $Certificate.Subject -match "\.local|\.corp|\.internal") {
+            $SSLInspectionIndicators += "Certificate subject suggests internal SSL inspection"
+        }
+        
+        # Check if certificate is self-signed or issued by internal CA
+        if ($Certificate.Issuer -eq $Certificate.Subject) {
+            $SSLInspectionIndicators += "Self-signed certificate detected"
+        } elseif ($Certificate.Issuer -notmatch ($ExpectedIssuers -join "|")) {
+            $SSLInspectionIndicators += "Certificate issued by non-standard CA (possible SSL inspection)"
+        }
+        
+        Write-LogEx -Message "  [+] TLS $Protocol successful" -LogName $LogName -Level 'Success' -ToScreenOnly
+        
+        $ConnectedReport = [PSCustomObject]@{
+            Hostname                = $Endpoint
+            IPAddress               = $IPAddress
+            PortChecked             = $Port
+            Certificate             = $Certificate.Subject
+            Thumbprint              = $Certificate.Thumbprint
+            Issuer                  = $Certificate.Issuer
+            CertIssueDate           = $Certificate.NotBefore
+            CertExpires             = $Certificate.NotAfter
+            KeyLength               = $Certificate.PublicKey.Key.KeySize
+            CertificateSignature    = $Certificate.SignatureAlgorithm.FriendlyName
+            CipherUsed              = $ConnectedCipher
+            ProtocolVersion         = $Protocol
+            ProtocolSupported       = "True"
+            SSLInspectionDetected   = if ($SSLInspectionIndicators.Count -gt 0) { "Yes" } else { "No" }
+            SSLInspectionIndicators = if ($SSLInspectionIndicators.Count -gt 0) { $SSLInspectionIndicators -join "; " } else { "None" }
+        }
+        
+        Write-Log -String "+++++++++++++++++++++++++++++++++++ CERTIFICATE DETAILS +++++++++++++++++++++++++++++++++++++++++++++" -Name $LogName
+        foreach ($property in $ConnectedReport.PSObject.Properties) {
+            Write-Log -String "$($property.Name): $($property.Value)" -Name $LogName
+        }
+        Write-Log -String "+++++++++++++++++++++++++++++++++++ CERTIFICATE DETAILS +++++++++++++++++++++++++++++++++++++++++++++" -Name $LogName
+        
+        # Alert if SSL inspection is detected
+        if ($SSLInspectionIndicators.Count -gt 0) {
+            Write-LogEx -Message "    [!] SSL Inspection detected: $($SSLInspectionIndicators -join ', ')" -LogName $LogName -Level 'Warning' -ToScreen
+        }
     }
-    $TenantIDInfo = ($TenantInfo.authorization_endpoint).split("/")
+    catch {
+        # Enhanced error handling with categorization and SSL inspection detection
+        $ErrorCategory = "Unknown"
+        $FriendlyMessage = $_.Exception.Message
+        $TroubleshootingTip = ""
+        $SSLInspectionSuspected = $false
+        
+        # Categorize the error based on exception message patterns
+        switch -Regex ($_.Exception.Message) {
+            "forcibly closed by the remote host" {
+                $ErrorCategory = "Connection Reset"
+                $FriendlyMessage = "Server rejected the TLS handshake (connection reset)"
+                $TroubleshootingTip = "Server may not support $Protocol or has security policies blocking this version"
+                $SSLInspectionSuspected = $true
+            }
+            "The request was aborted|The operation timed out" {
+                $ErrorCategory = "Timeout"
+                $FriendlyMessage = "TLS handshake timed out"
+                $TroubleshootingTip = "Network latency or server overload may be causing delays"
+            }
+            "authentication failed|SSL handshake failed|handshake failure" {
+                $ErrorCategory = "Authentication Failed"
+                $FriendlyMessage = "TLS authentication failed during handshake"
+                $TroubleshootingTip = "Certificate validation or protocol negotiation issue"
+                $SSLInspectionSuspected = $true
+            }
+            "No such host is known|could not be resolved" {
+                $ErrorCategory = "DNS Resolution"
+                $FriendlyMessage = "Hostname could not be resolved"
+                $TroubleshootingTip = "DNS resolution issue or hostname is incorrect"
+            }
+            "The remote certificate is invalid|certificate.*invalid|certificate.*expired" {
+                $ErrorCategory = "Certificate Error"
+                $FriendlyMessage = "Server certificate validation failed"
+                $TroubleshootingTip = "Certificate may be expired, self-signed, or hostname mismatch"
+                $SSLInspectionSuspected = $true
+            }
+            "not supported|unsupported|protocol.*not.*supported" {
+                $ErrorCategory = "Protocol Not Supported"
+                $FriendlyMessage = "TLS protocol version not supported by server"
+                $TroubleshootingTip = "Server does not support $Protocol - try a different TLS version"
+            }
+            "No connection could be made|actively refused" {
+                $ErrorCategory = "Connection Refused"
+                $FriendlyMessage = "Connection was actively refused by the server"
+                $TroubleshootingTip = "Port may be closed or service not running"
+            }
+            "trust.*fail|chain.*fail|certificate.*chain" {
+                $ErrorCategory = "Certificate Trust Error"
+                $FriendlyMessage = "Certificate trust chain validation failed"
+                $TroubleshootingTip = "Certificate chain is broken or uses untrusted CA"
+                $SSLInspectionSuspected = $true
+            }
+            default {
+                $ErrorCategory = "TLS Handshake Error"
+                $FriendlyMessage = $_.Exception.Message
+                $TroubleshootingTip = "General TLS handshake failure - check server configuration"
+                $SSLInspectionSuspected = $true
+            }
+        }
+        
+        # Additional SSL inspection detection logic for failed connections
+        $SSLInspectionIndicators = @()
+        if ($SSLInspectionSuspected) {
+            # Check for patterns that commonly indicate SSL inspection interference
+            if ($_.Exception.Message -match "certificate.*not.*trusted|certificate.*invalid|unknown.*authority") {
+                $SSLInspectionIndicators += "Certificate trust issues suggest SSL inspection device"
+            }
+            if ($_.Exception.Message -match "handshake.*failure|protocol.*error") {
+                $SSLInspectionIndicators += "Handshake failure pattern common with SSL inspection"
+            }
+            if ($ErrorCategory -eq "Connection Reset" -and $Protocol -eq "Tls13") {
+                $SSLInspectionIndicators += "TLS 1.3 connection reset often caused by SSL inspection devices"
+            }
+        }
+        
+        # Enhanced screen output with SSL inspection warning
+        $DisplayMessage = "  [-] TLS $Protocol failed: $FriendlyMessage"
+        if ($SSLInspectionIndicators.Count -gt 0) {
+            $DisplayMessage += " [SSL INSPECTION SUSPECTED]"
+        }
+        Write-LogEx -Message $DisplayMessage -LogName $LogName -Level 'Failure' -ToScreen
+        
+        $UnableConnectReport = [PSCustomObject]@{
+            Hostname                  = $Endpoint
+            IPAddress                 = $IPAddress
+            PortChecked               = $Port
+            ProtocolVersion           = $Protocol
+            ProtocolSupported         = "False"
+            ErrorCategory             = $ErrorCategory
+            ErrorMessage              = $FriendlyMessage
+            OriginalErrorMessage      = $_.Exception.Message
+            TroubleshootingTip        = $TroubleshootingTip
+            SSLInspectionSuspected    = if ($SSLInspectionIndicators.Count -gt 0) { "Yes" } else { "No" }
+            SSLInspectionIndicators   = if ($SSLInspectionIndicators.Count -gt 0) { $SSLInspectionIndicators -join "; " } else { "None" }
+            InnerException            = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { "None" }
+        }
+        
+        Write-Log -String "+++++++++++++++++++++++++++++++++++ TLS FAILURE DETAILS +++++++++++++++++++++++++++++++++++++++++++++" -Name $LogName -OutHost
+        foreach ($property in $UnableConnectReport.PSObject.Properties) {
+            Write-Log -String "$($property.Name): $($property.Value)" -Name $LogName -OutHost
+        }
+        Write-Log -String "+++++++++++++++++++++++++++++++++++ TLS FAILURE DETAILS +++++++++++++++++++++++++++++++++++++++++++++" -Name $LogName -OutHost
+        
+        # Additional SSL inspection guidance
+        if ($SSLInspectionIndicators.Count -gt 0) {
+            Write-Log -String "SSL INSPECTION DETECTED - Consider bypassing SSL inspection for Microsoft Entra endpoints" -Name $LogName -OutHost
+            Write-Log -String "Common SSL inspection vendors: Zscaler, Blue Coat, Forcepoint, Palo Alto, SonicWall, Fortinet" -Name $LogName -OutHost
+        }
+    }
+    finally {
+        if ($SecureChannel) { 
+            try { $SecureChannel.Close() } catch { }
+            try { $SecureChannel.Dispose() } catch { }
+        }
+        if ($Stream) { 
+            try { $Stream.Close() } catch { }
+            try { $Stream.Dispose() } catch { }
+        }
+        if ($SocketClient) { 
+            try { $SocketClient.Close() } catch { }
+            try { $SocketClient.Dispose() } catch { }
+        }
+    }
+}
+
+function Add-EndpointToHashtable {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Endpoint,
+        
+        [Parameter(Mandatory)]
+        [array]$IPAddresses,
+        
+        [Parameter(Mandatory)]
+        [hashtable]$HashTable
+    )
+    
+    if (-not $HashTable.ContainsKey($Endpoint)) {
+        $HashTable[$Endpoint] = @()
+    }
+    
+    foreach ($IP in $IPAddresses) {
+        if ($IP -notin $HashTable[$Endpoint]) {
+            $HashTable[$Endpoint] += $IP
+        }
+    }
+}
+
+function Test-SingleConnection {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Endpoint,
+        
+        [Parameter(Mandatory)]
+        [string]$IPAddress,
+        
+        [Parameter(Mandatory)]
+        [int]$Port,
+        
+        [Parameter(Mandatory)]
+        [int]$Timeout,
+        
+        [Parameter(Mandatory)]
+        [array]$ProtocolArray,
+        
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    $TCPClient = $null
+    $PortStatus = "Closed"
+    
+    try {
+        $TCPClient = New-Object System.Net.Sockets.TcpClient
+        $ConnectTask = $TCPClient.ConnectAsync($IPAddress, $Port)
+        $PortCheck = $ConnectTask.Wait($Timeout)
+        
+        if ($PortCheck -and $TCPClient.Connected) {
+            $PortStatus = "Open"
+            Write-LogEx -Message "[+] $Endpoint ($IPAddress) - Port $Port Open" -LogName $LogName -Level 'Success' -ToScreenOnly
+            Write-Log -String "Port $Port for $Endpoint IP Address $IPAddress is Open" -Name $LogName
+        }
+        else {
+            Write-LogEx -Message "[-] $Endpoint ($IPAddress) - Port $Port Closed/Unreachable" -LogName $LogName -Level 'Failure' -ToScreen
+            Write-Log -String "Connection timeout for $Endpoint IP Address: $IPAddress" -Name $LogName -OutHost
+            return $false
+        }
+    }
+    catch [System.TimeoutException] {
+        Write-LogEx -Message "[-] $Endpoint ($IPAddress) - Connection timeout" -LogName $LogName -Level 'Failure' -ToScreen
+        Write-Log -String "Timed out attempting to connect to $Endpoint IP Address $IPAddress" -Name $LogName -OutHost
+        return $false
+    }
+    catch {
+        Write-LogEx -Message "[-] $Endpoint ($IPAddress) - Connection error: $($_.Exception.Message)" -LogName $LogName -Level 'Failure' -ToScreen
+        Write-Log -String "Connection error for $Endpoint IP Address $IPAddress : $($_.Exception.Message)" -Name $LogName -OutHost
+        return $false
+    }
+    finally {
+        if ($TCPClient) { 
+            try { $TCPClient.Close() } catch { }
+            try { $TCPClient.Dispose() } catch { }
+        }
+    }
+    
+    if ($PortStatus -eq 'Open') {
+        foreach ($Protocol in $ProtocolArray) {
+            Test-TLSConnection -Endpoint $Endpoint -IPAddress $IPAddress -Port $Port -Protocol $Protocol -LogName $LogName
+        }
+        return $true
+    }
+    
+    return $false
+}
+
+function Get-WANIPAddress {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    $WANServices = @(
+        @{ URL = 'https://checkip.info/json'; IPProperty = 'IP' },
+        @{ URL = 'https://ipinfo.io/json'; IPProperty = 'ip' },
+        @{ URL = 'https://api.ipify.org?format=json'; IPProperty = 'ip' }
+    )
+    
+    foreach ($Service in $WANServices) {
+        try {
+            $Response = Invoke-RestMethod -Method Get -Uri $Service.URL -TimeoutSec 10
+            $IPProperty = $Service.IPProperty
+            
+            if ($Response.$IPProperty) {
+                Write-LogEx -Message "Successfully retrieved WAN IP from $($Service.URL)" -LogName $LogName -Level 'Success'
+                return $Response
+            }
+        }
+        catch [System.TimeoutException] {
+            Write-LogEx -Message "Timeout retrieving WAN IP from $($Service.URL)" -LogName $LogName -Level 'Warning'
+            continue
+        }
+        catch {
+            Write-LogEx -Message "Failed to retrieve WAN IP from $($Service.URL): $($_.Exception.Message)" -LogName $LogName -Level 'Warning'
+            continue
+        }
+    }
+    
+    Write-LogEx -Message "Unable to retrieve WAN IP from any service" -LogName $LogName -Level 'Warning' -ToScreen
+    return @{ IP = "Unable to determine"; hostname = "Unknown"; city = "Unknown"; region = "Unknown"; country = "Unknown"; asn = "Unknown" }
+}
+
+function Test-Prerequisites {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    $ComponentScript = Join-Path $LogPath "ServiceDevRegConAnalyzer.ps1"
+    if (-not (Test-Path -Path $ComponentScript)) {
+        Write-LogEx -Message "Required component script not found: $ComponentScript" -LogName $LogName -Level 'Error' -ToScreen
+        Write-LogEx -Message "Please ensure you are running this script from the same directory as ServiceDevRegConAnalyzer.ps1" -LogName $LogName -Level 'Error' -ToScreen
+        throw "Required component script not found"
+    }
+    else {
+        Write-LogEx -Message "Required component script found" -LogName $LogName -Level 'Success'
+    }
+    
+    $CurrentPrincipal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $CurrentPrincipal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        Write-LogEx -Message "Script must be run as Administrator" -LogName $LogName -Level 'Error' -ToScreen
+        throw "Insufficient privileges"
+    }
+}
+
+function Get-SystemInformation {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    Write-LogEx -Message "Retrieving system information..." -LogName $LogName -Level 'Info' -ToScreen
+    
+    $DomainJoined = $null
+    try {
+        $DomainJoined = [System.DirectoryServices.ActiveDirectory.Domain]::GetComputerDomain()
+        Write-LogEx -Message "Machine is domain joined: $($DomainJoined.Name)" -LogName $LogName -Level 'Success'
+    }
+    catch {
+        Write-LogEx -Message "Machine is not domain joined or unable to determine domain status: $($_.Exception.Message)" -LogName $LogName -Level 'Warning'
+    }
+    
+    $User = $env:USERNAME
+    $Script:TenantDomain = if ($TenantDomain) { $TenantDomain } else { $env:USERDNSDOMAIN }
+    $UserUPN = "$env:USERNAME@$Script:TenantDomain"
+    
+    Write-Log -String "User UPN: $UserUPN" -Name $LogName -OutHost
+    Write-Log -String "User who executed script: $User" -Name $LogName -OutHost
+    Write-Log -String "Tenant domain: $Script:TenantDomain" -Name $LogName -OutHost
+    Write-Log -String "Client is Domain joined: $($null -ne $DomainJoined)" -Name $LogName -OutHost
+    
+    if ($DomainJoined) {
+        Write-Log -String "Host joined Domain Name: $($DomainJoined.Name)" -Name $LogName -OutHost
+    }
+    
+    $Hostname = ([System.Net.Dns]::GetHostByName(($env:COMPUTERNAME))).Hostname
+    $OS = Get-CimInstance -ClassName Win32_OperatingSystem | Select-Object Caption, OSArchitecture, Version, BuildNumber
+    $ConnectionInfo = Get-NetIPConfiguration | Where-Object { $null -ne $_.IPv4DefaultGateway -and $_.NetAdapter.Status -ne "Disconnected" }
+    
+    Write-Log -String "Client hostname: $Hostname" -Name $LogName -OutHost
+    Write-Log -String "Host Operating System: $($OS.Caption)" -Name $LogName -OutHost
+    Write-Log -String "Host Operating System Architecture: $($OS.OSArchitecture)" -Name $LogName -OutHost
+    Write-Log -String "Host Operating System Version: $($OS.Version)" -Name $LogName -OutHost
+    Write-Log -String "Host Operating System Build Number: $($OS.BuildNumber)" -Name $LogName -OutHost
+    
+    if ($ConnectionInfo) {
+        Write-Log -String "Host connected interface: $($ConnectionInfo.InterfaceAlias)" -Name $LogName -OutHost
+        Write-Log -String "Host IP Address: $($ConnectionInfo.IPv4Address.IPAddress)" -Name $LogName -OutHost
+        Write-Log -String "Host Default Gateway IP: $($ConnectionInfo.IPv4DefaultGateway.NextHop)" -Name $LogName -OutHost
+        Write-Log -String "Host Configured DNS server(s): $($ConnectionInfo.DNSServer.ServerAddresses -join ', ')" -Name $LogName -OutHost
+    }
+    
+    $VPNCheck = Get-VpnConnection -ErrorAction SilentlyContinue | Where-Object { $_.ConnectionStatus -ne "Disconnected" }
+    if ($VPNCheck) {
+        Write-Log -String "Host VPN connection status: $($VPNCheck.ConnectionStatus)" -Name $LogName -OutHost
+        Write-Log -String "Host VPN Name: $($VPNCheck.Name)" -Name $LogName -OutHost
+    }
+    
+    $WAN = Get-WANIPAddress -LogName $LogName
+    Write-Log -String "Host WAN IP: $($WAN.IP)" -Name $LogName -OutHost
+    Write-Log -String "WAN Hostname: $($WAN.hostname)" -Name $LogName -OutHost
+    Write-Log -String "WAN City: $($WAN.city)" -Name $LogName -OutHost
+    Write-Log -String "WAN Region: $($WAN.region)" -Name $LogName -OutHost
+    Write-Log -String "WAN Country: $($WAN.country)" -Name $LogName -OutHost
+    Write-Log -String "WAN ASN: $($WAN.asn)" -Name $LogName -OutHost
+    
+    $FirewallProfiles = @('Public', 'Private', 'Domain')
+    foreach ($FirewallProfileName in $FirewallProfiles) {
+        $FirewallProfile = Get-NetFirewallProfile -Name $FirewallProfileName
+        Write-Log -String "$FirewallProfileName Firewall Enabled: $($FirewallProfile.Enabled)" -Name $LogName -OutHost
+    }
+    
+    Write-LogEx -Message "Retrieving system diagnostic information..." -LogName $LogName -Level 'Info'
+    try {
+        $DSReg = dsregcmd.exe /Status
+        $DSReg | Out-File (Join-Path $LogPath "dsregcmd.log")
+        
+        $IPConfig = ipconfig.exe /all
+        $IPConfig | Out-File (Join-Path $LogPath "IPconfig.log")
+        
+        $FltMC = fltMC.exe
+        $FltMC | Out-File (Join-Path $LogPath "fltMC.log")
+        
+        Write-LogEx -Message "System diagnostic information saved to log files" -LogName $LogName -Level 'Success'
+    }
+    catch {
+        Write-LogEx -Message "Error collecting system diagnostic information: $($_.Exception.Message)" -LogName $LogName -Level 'Warning'
+    }
+}
+
+$Script:CommercialEndpoints = @('login.microsoftonline.com', 'device.login.microsoftonline.com', 'enterpriseregistration.windows.net', 'autologon.microsoftazuread-sso.com')
+$Script:WindowsHelloEndpoints = @('account.live.com', 'aadcdn.msftauth.net', 'aadcdn.msauth.net')
+$Script:GovEndpoints = @('login.microsoftonline.us', 'device.login.microsoftonline.us', 'enterpriseregistration.microsoftonline.us')
+$Script:GovWindowsHelloEndpoints = @('fp-afd.azurefd.us', 'account.live.com', 'acctcdn.msauth.net', 'aadcdn.msauthimages.us')
+
+$Script:IPHashtable = @{}
+$Script:PortsClosed = @{}
+
+function Get-USGov {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    Write-LogEx -Message "Resolving US Government tenant endpoints" -LogName $LogName -Level 'Info' -ToScreen
+    
+    try {
+        $USGovTenantUrl = "https://login.microsoftonline.us/getuserrealm.srf?json=1&login=$Script:TenantDomain"
+        $USGovHRD = Invoke-RestMethod -Method Get -Uri $USGovTenantUrl -TimeoutSec 10
+        Write-Log -String "USGov Domain: $($USGovHRD.NameSpaceType)" -Name $LogName -OutHost
+        Write-Log -String "USGov IDP Url: $($USGovHRD.AuthURL)" -Name $LogName -OutHost
+    }
+    catch {
+        Write-LogEx -Message "Unable to retrieve USGov tenant information: $($_.Exception.Message)" -LogName $LogName -Level 'Warning' -ToScreen
+    }
+    
+    foreach ($Endpoint in $Script:GovEndpoints) {
+        $DNS = Resolve-EndpointSafely -Endpoint $Endpoint -LogName $LogName -Critical
+        if ($DNS) {
+            Add-EndpointToHashtable -Endpoint $Endpoint -IPAddresses $DNS -HashTable $Script:IPHashtable
+        }
+    }
+    
+    if (-not $SkipWindowsHello) {
+        Write-LogEx -Message "Checking DNS resolution for US Government Windows Hello for Business endpoints" -LogName $LogName -Level 'Info' -ToScreen
+        foreach ($WHGEndpoint in $Script:GovWindowsHelloEndpoints) {
+            $DNS = Resolve-EndpointSafely -Endpoint $WHGEndpoint -LogName $LogName
+            if ($DNS) {
+                Add-EndpointToHashtable -Endpoint $WHGEndpoint -IPAddresses $DNS -HashTable $Script:IPHashtable
+            }
+        }
+    }
+    
+    Write-LogEx -Message "Completed USGov endpoint resolution. Total endpoints: $($Script:IPHashtable.Keys.Count)" -LogName $LogName -Level 'Success' -ToScreen
+    Test-Connectivity -LogName $LogName
+}
+
+function Get-Commercial {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    Write-LogEx -Message "`n=== Resolving Commercial Tenant Endpoints ===" -LogName $LogName -Level 'Info' -ToScreenOnly
+    
+    foreach ($Endpoint in $Script:CommercialEndpoints) {
+        $DNS = Resolve-EndpointSafely -Endpoint $Endpoint -LogName $LogName -Critical
+        if ($DNS) {
+            Add-EndpointToHashtable -Endpoint $Endpoint -IPAddresses $DNS -HashTable $Script:IPHashtable
+        }
+    }
+    
+    if (-not $SkipWindowsHello) {
+        Write-LogEx -Message "`n--- Windows Hello for Business Endpoints ---" -LogName $LogName -Level 'Info' -ToScreenOnly
+        foreach ($WHCEndpoint in $Script:WindowsHelloEndpoints) {
+            $DNS = Resolve-EndpointSafely -Endpoint $WHCEndpoint -LogName $LogName
+            if ($DNS) {
+                Add-EndpointToHashtable -Endpoint $WHCEndpoint -IPAddresses $DNS -HashTable $Script:IPHashtable
+            }
+        }
+    }
+    
+    Write-LogEx -Message "`nEndpoint resolution complete. Total: $($Script:IPHashtable.Keys.Count) endpoints" -LogName $LogName -Level 'Success' -ToScreenOnly
+    Test-Connectivity -LogName $LogName
+}
+
+function Get-USGov {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    Write-LogEx -Message "`n=== Resolving US Government Tenant Endpoints ===" -LogName $LogName -Level 'Info' -ToScreenOnly
+    
+    try {
+        $USGovTenantUrl = "https://login.microsoftonline.us/getuserrealm.srf?json=1&login=$Script:TenantDomain"
+        $USGovHRD = Invoke-RestMethod -Method Get -Uri $USGovTenantUrl -TimeoutSec 10
+        Write-Log -String "USGov Domain: $($USGovHRD.NameSpaceType)" -Name $LogName -OutHost
+        Write-Log -String "USGov IDP Url: $($USGovHRD.AuthURL)" -Name $LogName -OutHost
+    }
+    catch {
+        Write-LogEx -Message "Unable to retrieve USGov tenant information: $($_.Exception.Message)" -LogName $LogName -Level 'Warning' -ToScreen
+    }
+    
+    foreach ($Endpoint in $Script:GovEndpoints) {
+        $DNS = Resolve-EndpointSafely -Endpoint $Endpoint -LogName $LogName -Critical
+        if ($DNS) {
+            Add-EndpointToHashtable -Endpoint $Endpoint -IPAddresses $DNS -HashTable $Script:IPHashtable
+        }
+    }
+    
+    if (-not $SkipWindowsHello) {
+        Write-LogEx -Message "`n--- US Government Windows Hello for Business Endpoints ---" -LogName $LogName -Level 'Info' -ToScreenOnly
+        foreach ($WHGEndpoint in $Script:GovWindowsHelloEndpoints) {
+            $DNS = Resolve-EndpointSafely -Endpoint $WHGEndpoint -LogName $LogName
+            if ($DNS) {
+                Add-EndpointToHashtable -Endpoint $WHGEndpoint -IPAddresses $DNS -HashTable $Script:IPHashtable
+            }
+        }
+    }
+    
+    Write-LogEx -Message "`nEndpoint resolution complete. Total: $($Script:IPHashtable.Keys.Count) endpoints" -LogName $LogName -Level 'Success' -ToScreenOnly
+    Test-Connectivity -LogName $LogName
+}
+
+function Get-TenantInfo {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    $TempArray = @()
+    
+    Write-LogEx -Message "Retrieving Tenant Information..." -LogName $LogName -Level 'Info' -ToScreen
+    
+    $TenantUrl = "https://login.windows.net/$Script:TenantDomain/.well-known/openid-configuration"
+    try {
+        $TenantInfo = Invoke-RestMethod -Method Get -Uri $TenantUrl -TimeoutSec 10
+    }
+    catch {
+        Write-LogEx -Message "Failed to retrieve tenant info automatically: $($_.Exception.Message)" -LogName $LogName -Level 'Warning' -ToScreen
+        try {
+            $Script:TenantDomain = Read-Host -Prompt "Enter Entra domain (Example: YourDomain.onmicrosoft.com)"
+            $TenantUrl = "https://login.windows.net/$Script:TenantDomain/.well-known/openid-configuration"
+            $TenantInfo = Invoke-RestMethod -Method Get -Uri $TenantUrl -TimeoutSec 10
+        }
+        catch [System.TimeoutException] {
+            Write-LogEx -Message "Timed out retrieving Tenant details. Check connectivity to login.windows.net" -LogName $LogName -Level 'Error' -ToScreen
+            throw
+        }
+        catch {
+            Write-LogEx -Message "Failed to retrieve tenant information: $($_.Exception.Message)" -LogName $LogName -Level 'Error' -ToScreen
+            throw
+        }
+    }
+    
+    $TenantIDInfo = ($TenantInfo.authorization_endpoint).Split("/")
     $TenantID = $TenantIDInfo[3]
     $CloudInstance = $TenantInfo.cloud_instance_name
     $TenantCloud = $TenantInfo.tenant_region_scope
-    Write-Log -String "Tenant ID: $TenantID" -Name $Logname -OutHost
-    Write-Log -String "Cloud Instance: $CloudInstance" -Name $Logname -OutHost
-    Write-Log -String "Tenant Cloud: $TenantCloud" -Name $Logname -OutHost
-    #===========================================================================================
-    # Checking the get user realm endpoint to get home realm related information. 
-    $HRDUrl = "https://login.microsoftonline.com/getuserrealm.srf?json=1&login=$TenantDomain"
+    
+    Write-Log -String "Tenant ID: $TenantID" -Name $LogName -OutHost
+    Write-Log -String "Cloud Instance: $CloudInstance" -Name $LogName -OutHost
+    Write-Log -String "Tenant Cloud: $TenantCloud" -Name $LogName -OutHost
+    
+    $HRDUrl = "https://login.microsoftonline.com/getuserrealm.srf?json=1&login=$Script:TenantDomain"
     try {
         $HomeRealmDiscoveryInfo = Invoke-RestMethod -Method Get -Uri $HRDUrl -TimeoutSec 10
+        Write-Log -String "Domain Authentication Type: $($HomeRealmDiscoveryInfo.NameSpaceType)" -Name $LogName -OutHost
+        Write-Log -String "Tenant IDP URL: $($HomeRealmDiscoveryInfo.AuthURL)" -Name $LogName -OutHost
     }
     catch [System.TimeoutException] {
-        Write-Log -String "Timed out attempting home realm discovery" -Name $Logname -OutHost
-        Write-Log -String "Ensure that login.microsoftonline.com is reachable" -Name $Logname -OutHost
-        Write-Error "Encountered a timeout exception attempting Home Realm Discovery, see log for details" -ErrorAction Stop
+        Write-LogEx -Message "Timed out attempting home realm discovery. Ensure login.microsoftonline.com is reachable" -LogName $LogName -Level 'Error' -ToScreen
+        throw
     }
     catch {
-        Write-Log -String "$($_.Exception.Message)" -Name $Logname -OutHost
-        Write-Error "Encountered an exception attempting to retrieve tenant information, see log for details" -ErrorAction Stop
+        Write-LogEx -Message "Failed home realm discovery: $($_.Exception.Message)" -LogName $LogName -Level 'Error' -ToScreen
+        throw
     }
-    $DomainAuth = $HomeRealmDiscoveryInfo.NameSpaceType
-    $IDP = $HomeRealmDiscoveryInfo.AuthURL
-    Write-Log -String "Domain Authentication Type: $DomainAuth" -Name $Logname -OutHost
-    Write-Log -String "Tenant IDP URL: $IDP" -Name $Logname -OutHost
-    #===========================================================================================
-    # Retrieve Tenant Specific Endpoints to be included in connectivity testing.
-    Write-Log -String "Retrieving Tenant Specific endpoints to test connectivity against" -Name $Logname -OutHost
+    
+    Write-LogEx -Message "Retrieving tenant-specific endpoints" -LogName $LogName -Level 'Info'
     foreach ($Property in $TenantInfo.PSObject.Properties) {
-        $PropertyName = $Property.Name
-        $PropertValue = $Property.Value
-
-        if (($PropertyName -match "endpoint") -or ($PropertyName -match "issuer") -or ($PropertyName -match "rbac")) {
-            $TenantEndpointObjects = $PropertValue -split "/"
-            $TempArray += $TenantEndpointObjects[2]
-        } 
+        if (($Property.Name -match "endpoint") -or ($Property.Name -match "issuer") -or ($Property.Name -match "rbac")) {
+            $TenantEndpointObjects = $Property.Value -split "/"
+            if ($TenantEndpointObjects.Count -gt 2) {
+                $TempArray += $TenantEndpointObjects[2]
+            }
+        }
     }
+    
     if ($HomeRealmDiscoveryInfo.NameSpaceType -eq "Federated") {
         $FederationEndpoint = $HomeRealmDiscoveryInfo.AuthURL -split "/"
-        $TempArray += $FederationEndpoint[2]     
-    }
-
-    # Switch to determine which tenant to add the tenant specific endpoints to. Regex pattern used to filter hostnames from other data.
-    Write-Log -String "Adding tenant specific endpoints to pre-defined endpoints" -Name $Logname -OutHost
-    switch ($TenantCloud) {
-        "USG" {
-            $AdditionalEndpoints = ($TempArray | Select-String -Pattern "^(?=.{1,255}$)[0-9A-Za-z](?:(?:[0-9A-Za-z]|-){0,61}[0-9A-Za-z])?(?:\.[0-9A-Za-z](?:(?:[0-9A-Za-z]|-){0,61}[0-9A-Za-z])?)*\.?$" ).Matches.Value
-            $GovEndpointAdd = $AdditionalEndpoints | Select-Object -Unique
-            $Script:GovEndpoints += $GovEndpointAdd 
+        if ($FederationEndpoint.Count -gt 2) {
+            $TempArray += $FederationEndpoint[2]
         }
-        "USGov" {
-            $AdditionalEndpoints = ($TempArray | Select-String -Pattern "^(?=.{1,255}$)[0-9A-Za-z](?:(?:[0-9A-Za-z]|-){0,61}[0-9A-Za-z])?(?:\.[0-9A-Za-z](?:(?:[0-9A-Za-z]|-){0,61}[0-9A-Za-z])?)*\.?$" ).Matches.Value
-            $GovEndpointAdd = $AdditionalEndpoints | Select-Object -Unique
-            $Script:GovEndpoints += $GovEndpointAdd 
+    }
+    
+    $HostnameRegex = "^(?=.{1,255}$)[0-9A-Za-z](?:(?:[0-9A-Za-z]|-){0,61}[0-9A-Za-z])?(?:\.[0-9A-Za-z](?:(?:[0-9A-Za-z]|-){0,61}[0-9A-Za-z])?)*\.?$"
+    $AdditionalEndpoints = ($TempArray | Select-String -Pattern $HostnameRegex).Matches.Value | Select-Object -Unique
+    
+    switch ($TenantCloud) {
+        { $_ -in @("USG", "USGov") } {
+            $Script:GovEndpoints += $AdditionalEndpoints
+            Write-LogEx -Message "Tenant is in $TenantCloud, calling Get-USGov function" -LogName $LogName -Level 'Info' -ToScreen
+            Get-USGov -LogName $LogName
         }
         default {
-            $AdditionalEndpoints = ($TempArray | Select-String -Pattern "^(?=.{1,255}$)[0-9A-Za-z](?:(?:[0-9A-Za-z]|-){0,61}[0-9A-Za-z])?(?:\.[0-9A-Za-z](?:(?:[0-9A-Za-z]|-){0,61}[0-9A-Za-z])?)*\.?$" ).Matches.Value
-            $ComEndpointAdd = $AdditionalEndpoints | Select-Object -Unique
-            $Script:CommercialEndpoints += $ComEndpointAdd             
+            $Script:CommercialEndpoints += $AdditionalEndpoints
+            Write-LogEx -Message "Tenant is in Commercial Cloud, calling Get-Commercial function" -LogName $LogName -Level 'Info' -ToScreen
+            Get-Commercial -LogName $LogName
         }
     }
-     
-    # Switch to determine which function to call after tenant information has been retrieved.
-    Switch ($TenantCloud) {
-        "USG" { Write-Log -String "Tenant is in (USG) FairFax, calling Get-USGov function" -Name $Logname -OutHost; Get-USGov }
-        "USGov" { Write-Log -String "Tenant is in (USGov) Arlington, calling Get-USGov function" -Name $Logname -OutHost; Get-USGov } 
-        default { Write-Log -String "Tenant is in Commercial Cloud, calling Get-Commercial function" -Name $Logname -OutHost; Get-Commercial }
-     
-    }    
-    
 }
 
 function Test-Connectivity {
-    $Json = $IPHashtable | ConvertTo-Json
-    $path = Get-Location
-    $Json | Out-File -FilePath $path\IPs.json | Out-Null
-    # Specify protocols we are going to use to test with to confirm TLS is not being interfered with (Only testing with TLS 1.2 and TLS 1.3).
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    Write-LogEx -Message "`n=== Starting Connectivity Tests ===" -LogName $LogName -Level 'Info' -ToScreenOnly
+    
+    $Json = $Script:IPHashtable | ConvertTo-Json -Depth 3
+    $JsonPath = Join-Path $LogPath "IPs.json"
+    $Json | Out-File -FilePath $JsonPath
+    Write-LogEx -Message "IP mappings saved to: $JsonPath" -LogName $LogName -Level 'Success'
+    
     $Protocols = [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12, [Net.SecurityProtocolType]::Tls13
     $ProtocolArray = $Protocols -split ","
-    [int]$Port = 443
-    # Specify Timeout to wait for connection in milliseconds.
-    $Timeout = 500
-    # Itinerate through the Hashtable for each endpoint IP address to check if Port is open or closed.
-    foreach ($HashEndpoint in $IPHashtable.Keys) {
-        Write-Log -String "Checking connectivity for Endpoint: $HashEndpoint" -Name $Logname -OutHost
-        foreach ($IPaddress in $IPHashtable[$HashEndpoint]) {
-            Write-Log -String " " -Name $Logname -OutHost
-            Write-Log -String "Checking IP Address: $IPaddress" -Name $Logname -OutHost
-            # Build the TCP Client to make the connection to IP and Port.
-            try {
-                $TCPClient = New-Object System.Net.Sockets.TcpClient
-                $Portcheck = $TCPClient.ConnectAsync($IPaddress, $Port).Wait($Timeout)
-            }
-            catch [System.TimeoutException] {
-                Write-Log -String "Timed out attempting to connect to $HashEndpoint IP Address $IPaddress" -Name $Logname -OutHost
-            }
-            catch {
-                Write-Log -String "$($_.Exception.Message)" -Name $Logname -OutHost
-            }
-
-            # If connection is successful create a new variable with the port status and log it.
-            if ($Portcheck -eq 'True') {
-                $PortStatus = "Open"
-                $TcpClient.Close()
-                Write-Log -String "Port 443 for $HashEndpoint IP Address $IPaddress is $PortStatus" -Name $Logname -OutHost
-            }
-            else {
-                # If connection failed log the endpoint name and IP Address.
-                $PortStatus = "Closed"
-                Write-Log -String "Connection Timeout for $HashEndpoint IP Address: $IPaddress" -Name $Logname -OutHost
-                $TCPClient.Close()
-            }
-            # If Port 443 is open test connectivity and obtain connection details.
-            if ($PortStatus -eq 'Open') {
-                foreach ($Protocol in $ProtocolArray) {
-                    # Build a new client to check TLS connectivity.
-                    try {
-                        $SocketClient = New-Object System.Net.Sockets.Socket([System.Net.Sockets.SocketType]::Stream, [System.Net.Sockets.ProtocolType]::Tcp)
-                        $SocketClient.Connect($IPAddress, $Port)
-                    }
-                    catch {
-                        Write-Log -String "$($_.Exception.Message)" -Name $Logname -OutHost
-                    }
-                    
-                    try {
-                        # Retrieve connection details to be able to log them (Remote Certificate, Cipher used, Protocol connected etc.)
-                        $Stream = New-Object System.Net.Sockets.NetworkStream($SocketClient, $true)
-                        $SecureChannel = New-Object System.Net.Security.SslStream($Stream, $true)
-                        $SecureChannel.AuthenticateAsClient($HashEndpoint, $null, $Protocol, $false)
-                        $Certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]$SecureChannel.RemoteCertificate
-                        $ConnectedCipher = [System.Security.Authentication.CipherAlgorithmType]$SecureChannel.CipherAlgorithm
-                        $ProtocolStatus = "True"
-                        Write-Host ""
-                        Write-Host "SUCCESS!" -ForegroundColor Green
-                        Write-Host "Connected to $HashEndpoint with IP: $IPaddress using TLS Version $Protocol" -ForegroundColor Green
-                        # Save connection details to a PS Custom Object to be written to the log file.
-                        $ConnectedReport = [PSCustomObject]@{
-                            Hostname             = $HashEndpoint
-                            IPAddress            = $IPAddress
-                            PortChecked          = $Port
-                            Certificate          = $Certificate.Subject
-                            Thumbprint           = $Certificate.Thumbprint
-                            Issuer               = $Certificate.Issuer
-                            CertIssueDate        = $Certificate.NotBefore
-                            CertExpires          = $Certificate.NotAfter
-                            KeyLength            = $Certificate.PublicKey.Key.KeySize
-                            CertificateSignature = $Certificate.SignatureAlgorithm.FriendlyName
-                            CipherUsed           = $ConnectedCipher
-                            ProtocolVersion      = $Protocol
-                            ProtocolSupported    = $ProtocolStatus
-                        
-                        }
-                        # Iterate through the PS Custom Object and write details retrieved from TLS Connection above to log file.
-                        foreach ($object in $ConnectedReport) {
-                            Write-Log -String "+++++++++++++++++++++++++++++++++++ CERTIFICATE DETAILS +++++++++++++++++++++++++++++++++++++++++++++" -Name $Logname -OutHost
-                            foreach ($i in $object.PSObject.Properties) {
-                                Write-log -String "$($i.Name), $($i.Value)" -Name $Logname -OutHost
-                            }
-                            Write-Log -String "+++++++++++++++++++++++++++++++++++ CERTIFICATE DETAILS +++++++++++++++++++++++++++++++++++++++++++++" -Name $Logname -OutHost
-                        }
-                          
-                    }
+    
+    $SuccessfulConnections = 0
+    $FailedConnections = 0
+    
+    foreach ($HashEndpoint in $Script:IPHashtable.Keys) {
+        Write-LogEx -Message "`nTesting: $HashEndpoint" -LogName $LogName -Level 'Info' -ToScreenOnly
         
-                    catch {
-                        # If Connection fails write to the log the hostname, IP address, Port and protocol used.
-                        $ProtocolStatus = "False"
-                        Write-Host ""
-                        Write-Host "FAILURE!" -ForegroundColor Red
-                        Write-Host "Unable to connect to $HashEndpoint IP Address of $IPAddress over port 443 with TLS version $Protocol" -ForegroundColor Red -ErrorAction Continue
-                        
-                        $UnableConnectReport = [PSCustomObject]@{
-                            Hostname          = $HashEndpoint
-                            IPAddress         = $IPaddress
-                            PortChecked       = $Port
-                            ProtocolVersion   = $Protocol
-                            ProtocolSupported = $ProtocolStatus
-                        }
-                        # Itinerate through the PS Custom Object and write details retrieved from TLS connection failure details above to log file.
-                        foreach ($object in $UnableConnectReport) {
-                            Write-Log -String "+++++++++++++++++++++++++++++++++++ TLS FAILURE DETAILS +++++++++++++++++++++++++++++++++++++++++++++" -Name $Logname -OutHost
-                            foreach ($i in $object.PSObject.Properties) {
-                                Write-Log -String "$($i.Name), $($i.Value)" -Name $Logname -OutHost
-                            }
-                            Write-Log -String "+++++++++++++++++++++++++++++++++++ TLS FAILURE DETAILS +++++++++++++++++++++++++++++++++++++++++++++" -Name $Logname -OutHost
-                        }
-                    }
-                    # Close the current connection.
-                    $SocketClient.Dispose()
-                    $SecureChannel.Dispose()
-                }
-
+        foreach ($IPAddress in $Script:IPHashtable[$HashEndpoint]) {
+            Write-Log -String "Checking IP Address: $IPAddress" -Name $LogName
+            
+            $ConnectionResult = Test-SingleConnection -Endpoint $HashEndpoint -IPAddress $IPAddress -Port $Port -Timeout $ConnectionTimeout -ProtocolArray $ProtocolArray -LogName $LogName
+            
+            if ($ConnectionResult) {
+                $SuccessfulConnections++
             }
             else {
-                # If port is closed log it and detail which endpoint and IP Address script was unable to connect to and add it to Hashtable to retrieva later.
-                Write-Log -String "Skipping diagnostics for $IPAddress as destination port is closed or unreachable" -Name $Logname -OutHost
-                Write-Host ""
-                Write-Host "Unable to connect to $IPaddress for $HashEndpoint over port 443 as it is either being blocked by a firewall / proxy or is unreachable" -ForegroundColor Red
-                $TCPClient.Close()
-                if ($Portsclosed.Contains($HashEndpoint -eq $false)) {
-                    $Portsclosed.$HashEndpoint = @()
-                    $Portsclosed.Add($HashEndpoint, "$IPaddress,")
+                $FailedConnections++
+                if (-not $Script:PortsClosed.ContainsKey($HashEndpoint)) {
+                    $Script:PortsClosed[$HashEndpoint] = @()
                 }
-                else {
-                    $Portsclosed.$HashEndpoint += "$IPaddress,"
-                }             
+                $Script:PortsClosed[$HashEndpoint] += $IPAddress
             }
         }
     }
-    # Notify that script has completed.
-    Write-Log -String "Script completed testing connectivity for user context" -Name $Logname
-    Write-Host ""
-    Write-Host "Script Completed under User Context, creating Scheduled Task to run a SYSTEM context check" -ForegroundColor Yellow
-    Write-Host ""
-    # Log IPs that were unreachable over port 443 for easier review.
-    foreach ($item in $Portsclosed.Keys) {
-        Write-Log -String "$item IP's Port 443 detected closed:" -Name $Logname -OutHost
-        foreach ($obj in $Portsclosed[$item].trimend(",").split(",")) {
-            Write-log -String "IP: $obj" -Name $Logname -OutHost
+    
+    Write-LogEx -Message "`n=== Connectivity Summary ===" -LogName $LogName -Level 'Info' -ToScreenOnly
+    Write-LogEx -Message "Successful connections: $SuccessfulConnections" -LogName $LogName -Level 'Success' -ToScreenOnly
+    Write-LogEx -Message "Failed connections: $FailedConnections" -LogName $LogName -Level $(if ($FailedConnections -gt 0) { 'Warning' } else { 'Success' }) -ToScreenOnly
+    
+    Write-Log -String "Script completed testing connectivity for user context" -Name $LogName
+    
+    if ($Script:PortsClosed.Keys.Count -gt 0) {
+        Write-LogEx -Message "`nFailed endpoints:" -LogName $LogName -Level 'Warning' -ToScreenOnly
+        foreach ($Endpoint in $Script:PortsClosed.Keys) {
+            Write-LogEx -Message "  [-] $Endpoint ($($Script:PortsClosed[$Endpoint].Count) IPs failed)" -LogName $LogName -Level 'Warning' -ToScreenOnly
+            Write-Log -String "$Endpoint - Port $Port closed for IPs: $($Script:PortsClosed[$Endpoint] -join ', ')" -Name $LogName -OutHost
         }
     }
-
-    Set-Task
+    
+    Write-LogEx -Message "`n=== Creating SYSTEM Context Task ===" -LogName $LogName -Level 'Info' -ToScreenOnly
+    Set-Task -LogName $LogName
 }
-Get-TenantInfo
+
+function Set-Task {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    try {
+        $TaskName = 'DevRegConnectivity'
+        $ComponentScript = Join-Path $LogPath "ServiceDevRegConAnalyzer.ps1"
+        $BatchContent = "Powershell -ExecutionPolicy Bypass -File `"$ComponentScript`""
+        $BatchPath = Join-Path $LogPath "run.bat"
+        
+        $BatchContent | Out-File $BatchPath -Encoding ASCII
+        
+        $TaskAction = New-ScheduledTaskAction -Execute $BatchPath -WorkingDirectory $LogPath
+        $Principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+        
+        Register-ScheduledTask $TaskName -Action $TaskAction -Principal $Principal -Force | Out-Null
+        Start-ScheduledTask $TaskName
+        
+        Write-LogEx -Message "Scheduled task '$TaskName' created and started" -LogName $LogName -Level 'Success' -ToScreen
+        
+        # Temporarily enable progress bars for this operation
+        $OriginalProgressPreference = $Global:ProgressPreference
+        $Global:ProgressPreference = 'Continue'
+        
+        try {
+            # Monitor task with progress bar
+            $StartTime = Get-Date
+            $TimeoutMinutes = 10  # Maximum time to wait for task completion
+            $CheckInterval = 2    # Check every 2 seconds
+            $ProgressId = 1
+            
+            do {
+                $TaskInfo = Get-ScheduledTaskInfo -TaskName $TaskName
+                $CurrentTime = Get-Date
+                $ElapsedSeconds = ($CurrentTime - $StartTime).TotalSeconds
+                $ElapsedMinutes = [math]::Round($ElapsedSeconds / 60, 1)
+                
+                # Calculate progress percentage (assuming max 10 minutes)
+                $ProgressPercent = [math]::Min(($ElapsedSeconds / ($TimeoutMinutes * 60)) * 100, 99)
+                
+                # Determine status message based on task state
+                try {
+                    $TaskState = (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue).State
+                } catch {
+                    $TaskState = "Unknown"
+                }
+                
+                switch ($TaskState) {
+                    'Running' { 
+                        $StatusMessage = "SYSTEM context connectivity tests in progress..." 
+                        $Activity = "Running Device Registration Connectivity Analysis"
+                    }
+                    'Ready' { 
+                        $StatusMessage = "Task completed successfully"
+                        $Activity = "Connectivity Analysis Complete"
+                        break
+                    }
+                    'Disabled' { 
+                        $StatusMessage = "Task is disabled"
+                        $Activity = "Task Error"
+                        break
+                    }
+                    default { 
+                        $StatusMessage = "Task state: $TaskState"
+                        $Activity = "Monitoring Task Status"
+                    }
+                }
+                
+                # Show progress bar with elapsed time and status
+                Write-Progress -Id $ProgressId -Activity $Activity -Status "$StatusMessage (Elapsed: ${ElapsedMinutes}m)" -PercentComplete $ProgressPercent
+                
+                # Check if task is still running (267009 = SCHED_S_TASK_RUNNING)
+                if ($TaskInfo.LastTaskResult -ne 267009) {
+                    Write-Progress -Id $ProgressId -Activity $Activity -Status "Task completed" -PercentComplete 100
+                    Start-Sleep -Seconds 1  # Brief pause to show 100% completion
+                    break
+                }
+                
+                # Timeout protection
+                if ($ElapsedSeconds -gt ($TimeoutMinutes * 60)) {
+                    Write-LogEx -Message "Task monitoring timed out after $TimeoutMinutes minutes" -LogName $LogName -Level 'Warning' -ToScreen
+                    break
+                }
+                
+                Start-Sleep -Seconds $CheckInterval
+                
+            } while ($TaskInfo.LastTaskResult -eq 267009)
+            
+            # Clear the progress bar
+            Write-Progress -Id $ProgressId -Activity "Complete" -Completed
+        }
+        finally {
+            # Restore original progress preference
+            $Global:ProgressPreference = $OriginalProgressPreference
+        }
+        
+        # Check final task result
+        $FinalTaskInfo = Get-ScheduledTaskInfo -TaskName $TaskName
+        if ($FinalTaskInfo.LastTaskResult -eq 0) {
+            Write-LogEx -Message "SYSTEM context task completed successfully" -LogName $LogName -Level 'Success' -ToScreen
+        } elseif ($FinalTaskInfo.LastTaskResult -eq 267009) {
+            Write-LogEx -Message "Task may still be running or timed out" -LogName $LogName -Level 'Warning' -ToScreen
+        } else {
+            Write-LogEx -Message "Task completed with result code: $($FinalTaskInfo.LastTaskResult)" -LogName $LogName -Level 'Warning' -ToScreen
+        }
+        
+        # Cleanup scheduled task and batch file.
+        try {
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+            Remove-Item $BatchPath -Force -ErrorAction SilentlyContinue
+            Write-LogEx -Message "Scheduled task cleaned up successfully" -LogName $LogName -Level 'Success' -ToScreen
+        }
+        catch {
+            Write-LogEx -Message "Warning: Could not clean up scheduled task: $($_.Exception.Message)" -LogName $LogName -Level 'Warning' -ToScreen
+        }
+        # Create a zip archive of log files
+        $LogFiles = Get-ChildItem -Path $LogPath | Where-Object { ($_.Extension -like "*.log") -or ($_.Extension -like "*.json") }
+        if ($LogFiles) {
+            $ArchivePath = Join-Path $LogPath "DevRegLogs.zip"
+            $LogFiles | Compress-Archive -DestinationPath $ArchivePath -Update
+            Write-LogEx -Message "Log archive created: $ArchivePath" -LogName $LogName -Level 'Success' -ToScreen
+        }
+    }
+    catch {
+        Write-LogEx -Message "Error in scheduled task creation/execution: $($_.Exception.Message)" -LogName $LogName -Level 'Error' -ToScreen
+        # Ensure progress bar is cleared on error
+        try {
+            Write-Progress -Id 1 -Activity "Error" -Completed
+        } catch { }
+        # Restore progress preference if it was changed
+        if ($OriginalProgressPreference) {
+            $Global:ProgressPreference = $OriginalProgressPreference
+        }
+    }
+}
+
+function Main {
+    try {
+        Write-LogEx -Message "Starting DevRegConnectivityAnalyzer v1.09" -LogName $Script:Logname -Level 'Info' -ToScreen
+        
+        Test-Prerequisites -LogName $Script:Logname
+        Get-SystemInformation -LogName $Script:Logname
+        Get-TenantInfo -LogName $Script:Logname
+    }
+    catch {
+        Write-LogEx -Message "Critical error: $($_.Exception.Message)" -LogName $Script:Logname -Level 'Error' -ToScreen
+        Write-LogEx -Message "Script execution failed. Check log file for details." -LogName $Script:Logname -Level 'Error' -ToScreen
+        throw
+    }
+    finally {
+        Write-LogEx -Message "Script execution completed" -LogName $Script:Logname -Level 'Info' -ToScreen
+    }
+}
+
+Main
