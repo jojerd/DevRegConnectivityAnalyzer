@@ -35,6 +35,7 @@ SOFTWARE.
         4/30/2025 - 1.08 Removed a bad timeout exception catch block that was causing the script to fail when it should have continued. 
                     Added a check for a required component script to be present in the same directory as this script.
         7/23/2025 - 1.09 Major refactoring for improved error handling, resource management, and logging optimization.
+        8/1/2025  - 1.10 Added support for proxy configuration and authentication.
 
 .SYNOPSIS
 Automates the process for checking device registration and Windows Hello for Business connectivity to Entra. Its a best effort attempt to check everything from IP
@@ -82,6 +83,11 @@ param(
 #Requires -RunAsAdministrator
 $Global:ProgressPreference = 'SilentlyContinue'
 $Script:Logname = 'DevRegConnectivity.log'
+
+# Global proxy configuration
+$Script:ProxyCredential = $null
+$Script:UseSystemProxy = $false
+$Script:ProxyConfigured = $false
 
 function Write-LogEx {
     [CmdletBinding()]
@@ -149,6 +155,158 @@ function Write-Log {
         else { 
             Write-Verbose $logstring 
         }
+    }
+}
+
+# Proxy detection and configuration functions
+function Test-ProxyConfiguration {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    Write-LogEx -Message "Detecting proxy configuration..." -LogName $LogName -Level 'Info'
+    
+    # Check system proxy settings
+    try {
+        $ProxySettings = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
+        
+        if ($ProxySettings.ProxyEnable -eq 1 -and $ProxySettings.ProxyServer) {
+            Write-LogEx -Message "System proxy detected: $($ProxySettings.ProxyServer)" -LogName $LogName -Level 'Info' -ToScreen
+            $Script:UseSystemProxy = $true
+            Request-ProxyCredentials -LogName $LogName | Out-Null
+            return $true
+        }
+        
+        # Check for automatic proxy detection
+        if ($ProxySettings.AutoDetect -eq 1) {
+            Write-LogEx -Message "Automatic proxy detection enabled" -LogName $LogName -Level 'Info' -ToScreen
+            $Script:UseSystemProxy = $true
+            Request-ProxyCredentials -LogName $LogName | Out-Null
+            return $true
+        }
+        
+        # Check for PAC file
+        if ($ProxySettings.AutoConfigURL) {
+            Write-LogEx -Message "PAC file configured: $($ProxySettings.AutoConfigURL)" -LogName $LogName -Level 'Info' -ToScreen
+            $Script:UseSystemProxy = $true
+            Request-ProxyCredentials -LogName $LogName | Out-Null
+            return $true
+        }
+        
+        Write-LogEx -Message "No proxy configuration detected" -LogName $LogName -Level 'Info'
+        return $false
+    }
+    catch {
+        Write-LogEx -Message "Error detecting proxy configuration: $($_.Exception.Message)" -LogName $LogName -Level 'Warning'
+        return $false
+    }
+}
+
+function Request-ProxyCredentials {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$LogName
+    )
+    
+    Write-LogEx -Message "Proxy detected. Checking if credentials are required..." -LogName $LogName -Level 'Info' -ToScreen
+    
+    # Test connectivity without credentials first
+    try {
+        $TestUrl = "https://login.microsoftonline.com"
+        $Response = Invoke-WebRequest -Uri $TestUrl -Method Head -TimeoutSec 10 -UseBasicParsing -ErrorAction Stop
+        Write-LogEx -Message "Proxy access successful without credentials" -LogName $LogName -Level 'Success'
+        return $true
+    }
+    catch {
+        if ($_.Exception.Message -match "407|Proxy Authentication Required|unauthorized") {
+            Write-LogEx -Message "Proxy requires authentication" -LogName $LogName -Level 'Warning' -ToScreen
+            
+            # Prompt for credentials
+            try {
+                $Script:ProxyCredential = Get-Credential -Message "Enter proxy credentials for authentication" -UserName "$env:USERDOMAIN\$env:USERNAME"
+                if ($Script:ProxyCredential) {
+                    Write-LogEx -Message "Proxy credentials provided" -LogName $LogName -Level 'Success' -ToScreen
+                    return $true
+                }
+                else {
+                    Write-LogEx -Message "No proxy credentials provided. Connectivity may fail." -LogName $LogName -Level 'Warning' -ToScreen
+                    return $false
+                }
+            }
+            catch {
+                Write-LogEx -Message "Error obtaining proxy credentials: $($_.Exception.Message)" -LogName $LogName -Level 'Warning' -ToScreen
+                return $false
+            }
+        }
+        else {
+            Write-LogEx -Message "Connectivity test failed (non-proxy related): $($_.Exception.Message)" -LogName $LogName -Level 'Warning'
+            return $false
+        }
+    }
+}
+
+function Invoke-RestMethodWithProxy {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Uri,
+        
+        [Parameter(Mandatory)]
+        [string]$LogName,
+        
+        [string]$Method = "Get",
+        [int]$TimeoutSec = 10,
+        [hashtable]$Headers = @{},
+        [string]$UserAgent = "DevRegConnectivityAnalyzer/1.10"
+    )
+    
+    $InvokeParams = @{
+        Uri = $Uri
+        Method = $Method
+        TimeoutSec = $TimeoutSec
+        Headers = $Headers
+        UserAgent = $UserAgent
+        ErrorAction = 'Stop'
+    }
+    
+    # Configure proxy settings if detected
+    if ($Script:UseSystemProxy) {
+        $InvokeParams['UseDefaultCredentials'] = $true
+        
+        if ($Script:ProxyCredential) {
+            $InvokeParams['ProxyCredential'] = $Script:ProxyCredential
+            Write-LogEx -Message "Using proxy with provided credentials for $Uri" -LogName $LogName -Level 'Info'
+        }
+        else {
+            Write-LogEx -Message "Using system proxy with default credentials for $Uri" -LogName $LogName -Level 'Info'
+        }
+    }
+    
+    try {
+        $Response = Invoke-RestMethod @InvokeParams
+        Write-LogEx -Message "Successfully retrieved data from $Uri" -LogName $LogName -Level 'Success'
+        return $Response
+    }
+    catch [System.Net.WebException] {
+        if ($_.Exception.Message -match "407|Proxy Authentication Required") {
+            Write-LogEx -Message "Proxy authentication failed for $Uri" -LogName $LogName -Level 'Error' -ToScreen
+            throw "Proxy authentication required but credentials invalid or not provided"
+        }
+        elseif ($_.Exception.Message -match "timeout|timed out") {
+            Write-LogEx -Message "Request to $Uri timed out" -LogName $LogName -Level 'Error'
+            throw "Request timeout - check network connectivity and proxy configuration"
+        }
+        else {
+            Write-LogEx -Message "Web request failed for $Uri : $($_.Exception.Message)" -LogName $LogName -Level 'Error'
+            throw
+        }
+    }
+    catch {
+        Write-LogEx -Message "Unexpected error calling $Uri : $($_.Exception.Message)" -LogName $LogName -Level 'Error'
+        throw
     }
 }
 
@@ -517,7 +675,7 @@ function Get-WANIPAddress {
     
     foreach ($Service in $WANServices) {
         try {
-            $Response = Invoke-RestMethod -Method Get -Uri $Service.URL -TimeoutSec 10
+            $Response = Invoke-RestMethodWithProxy -Uri $Service.URL -LogName $LogName -TimeoutSec 10
             $IPProperty = $Service.IPProperty
             
             if ($Response.$IPProperty) {
@@ -668,7 +826,7 @@ function Get-USGov {
     
     try {
         $USGovTenantUrl = "https://login.microsoftonline.us/getuserrealm.srf?json=1&login=$Script:TenantDomain"
-        $USGovHRD = Invoke-RestMethod -Method Get -Uri $USGovTenantUrl -TimeoutSec 10
+        $USGovHRD = Invoke-RestMethodWithProxy -Uri $USGovTenantUrl -LogName $LogName -TimeoutSec 10
         Write-Log -String "USGov Domain: $($USGovHRD.NameSpaceType)" -Name $LogName -OutHost
         Write-Log -String "USGov IDP Url: $($USGovHRD.AuthURL)" -Name $LogName -OutHost
     }
@@ -738,7 +896,7 @@ function Get-USGov {
     
     try {
         $USGovTenantUrl = "https://login.microsoftonline.us/getuserrealm.srf?json=1&login=$Script:TenantDomain"
-        $USGovHRD = Invoke-RestMethod -Method Get -Uri $USGovTenantUrl -TimeoutSec 10
+        $USGovHRD = Invoke-RestMethodWithProxy -Uri $USGovTenantUrl -LogName $LogName -TimeoutSec 10
         Write-Log -String "USGov Domain: $($USGovHRD.NameSpaceType)" -Name $LogName -OutHost
         Write-Log -String "USGov IDP Url: $($USGovHRD.AuthURL)" -Name $LogName -OutHost
     }
@@ -780,14 +938,14 @@ function Get-TenantInfo {
     
     $TenantUrl = "https://login.windows.net/$Script:TenantDomain/.well-known/openid-configuration"
     try {
-        $TenantInfo = Invoke-RestMethod -Method Get -Uri $TenantUrl -TimeoutSec 10
+        $TenantInfo = Invoke-RestMethodWithProxy -Uri $TenantUrl -LogName $LogName -TimeoutSec 10
     }
     catch {
         Write-LogEx -Message "Failed to retrieve tenant info automatically: $($_.Exception.Message)" -LogName $LogName -Level 'Warning' -ToScreen
         try {
             $Script:TenantDomain = Read-Host -Prompt "Enter Entra domain (Example: YourDomain.onmicrosoft.com)"
             $TenantUrl = "https://login.windows.net/$Script:TenantDomain/.well-known/openid-configuration"
-            $TenantInfo = Invoke-RestMethod -Method Get -Uri $TenantUrl -TimeoutSec 10
+            $TenantInfo = Invoke-RestMethodWithProxy -Uri $TenantUrl -LogName $LogName -TimeoutSec 10
         }
         catch [System.TimeoutException] {
             Write-LogEx -Message "Timed out retrieving Tenant details. Check connectivity to login.windows.net" -LogName $LogName -Level 'Error' -ToScreen
@@ -810,7 +968,7 @@ function Get-TenantInfo {
     
     $HRDUrl = "https://login.microsoftonline.com/getuserrealm.srf?json=1&login=$Script:TenantDomain"
     try {
-        $HomeRealmDiscoveryInfo = Invoke-RestMethod -Method Get -Uri $HRDUrl -TimeoutSec 10
+        $HomeRealmDiscoveryInfo = Invoke-RestMethodWithProxy -Uri $HRDUrl -LogName $LogName -TimeoutSec 10
         Write-Log -String "Domain Authentication Type: $($HomeRealmDiscoveryInfo.NameSpaceType)" -Name $LogName -OutHost
         Write-Log -String "Tenant IDP URL: $($HomeRealmDiscoveryInfo.AuthURL)" -Name $LogName -OutHost
     }
@@ -1057,7 +1215,16 @@ function Set-Task {
 
 function Main {
     try {
-        Write-LogEx -Message "Starting DevRegConnectivityAnalyzer v1.09" -LogName $Script:Logname -Level 'Info' -ToScreen
+        Write-LogEx -Message "Starting DevRegConnectivityAnalyzer v1.10" -LogName $Script:Logname -Level 'Info' -ToScreen
+        
+        # Initialize proxy configuration
+        Write-LogEx -Message "`n=== Proxy Configuration Check ===" -LogName $Script:Logname -Level 'Info' -ToScreenOnly
+        if (Test-ProxyConfiguration -LogName $Script:Logname) {
+            Write-LogEx -Message "Proxy configuration completed" -LogName $Script:Logname -Level 'Success' -ToScreen
+        } else {
+            Write-LogEx -Message "No proxy detected - using direct connection" -LogName $Script:Logname -Level 'Info' -ToScreen
+        }
+        $Script:ProxyConfigured = $true
         
         Test-Prerequisites -LogName $Script:Logname
         Get-SystemInformation -LogName $Script:Logname
