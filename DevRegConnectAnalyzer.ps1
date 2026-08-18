@@ -36,6 +36,10 @@ SOFTWARE.
                     Added a check for a required component script to be present in the same directory as this script.
         7/23/2025 - 1.09 Major refactoring for improved error handling, resource management, and logging optimization.
         8/1/2025  - 1.10 Added support for proxy configuration and authentication.
+        4/23/2026 - 1.11 Added cross-device passkey (caBLE) endpoint check (cable.ua5v.com) with caveats when blocked/unreachable — required for Android cross-device passkey sign-in.
+        8/18/2026 - 1.12 Fixed WinHTTP proxy detection so the proxy port is no longer stripped, and the detected proxy is now
+                    applied to outbound requests. Added an end-of-run summary report covering DNS, connection timeouts,
+                    reachable endpoints, certificates presented, TLS versions negotiated, and TLS inspection findings.
 
 .SYNOPSIS
 Automates the process for checking device registration and Windows Hello for Business connectivity to Entra. Its a best effort attempt to check everything from IP
@@ -84,10 +88,26 @@ param(
 $Global:ProgressPreference = 'SilentlyContinue'
 $Script:Logname = 'DevRegConnectivity.log'
 
+# Enforce modern TLS for outbound HTTP requests; include TLS 1.3 if available on this platform
+try {
+    $sp = [Net.SecurityProtocolType]::Tls12
+    if ([System.Enum]::IsDefined([Net.SecurityProtocolType], 'Tls13')) {
+        $sp = $sp -bor [Net.SecurityProtocolType]::Tls13
+    }
+    [Net.ServicePointManager]::SecurityProtocol = $sp
+} catch { }
+
 # Global proxy configuration
 $Script:ProxyCredential = $null
 $Script:UseSystemProxy = $false
+$Script:ProxyUri = $null
 $Script:ProxyConfigured = $false
+
+# Result collections used to build the end-of-run summary report
+$Script:DNSResults = New-Object System.Collections.ArrayList
+$Script:PortResults = New-Object System.Collections.ArrayList
+$Script:TLSResults = New-Object System.Collections.ArrayList
+$Script:ScriptStartTime = Get-Date
 
 function Write-LogEx {
     [CmdletBinding()]
@@ -168,13 +188,14 @@ function Test-ProxyConfiguration {
     
     Write-LogEx -Message "Detecting proxy configuration..." -LogName $LogName -Level 'Info'
     
-    # Check system proxy settings
+    # Check system proxy settings (WinINET / IE)
     try {
         $ProxySettings = Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings" -ErrorAction SilentlyContinue
         
         if ($ProxySettings.ProxyEnable -eq 1 -and $ProxySettings.ProxyServer) {
             Write-LogEx -Message "System proxy detected: $($ProxySettings.ProxyServer)" -LogName $LogName -Level 'Info' -ToScreen
             $Script:UseSystemProxy = $true
+            try { [System.Net.WebRequest]::DefaultWebProxy.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials } catch { }
             Request-ProxyCredentials -LogName $LogName | Out-Null
             return $true
         }
@@ -183,6 +204,7 @@ function Test-ProxyConfiguration {
         if ($ProxySettings.AutoDetect -eq 1) {
             Write-LogEx -Message "Automatic proxy detection enabled" -LogName $LogName -Level 'Info' -ToScreen
             $Script:UseSystemProxy = $true
+            try { [System.Net.WebRequest]::DefaultWebProxy.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials } catch { }
             Request-ProxyCredentials -LogName $LogName | Out-Null
             return $true
         }
@@ -191,17 +213,53 @@ function Test-ProxyConfiguration {
         if ($ProxySettings.AutoConfigURL) {
             Write-LogEx -Message "PAC file configured: $($ProxySettings.AutoConfigURL)" -LogName $LogName -Level 'Info' -ToScreen
             $Script:UseSystemProxy = $true
+            try { [System.Net.WebRequest]::DefaultWebProxy.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials } catch { }
             Request-ProxyCredentials -LogName $LogName | Out-Null
             return $true
         }
         
-        Write-LogEx -Message "No proxy configuration detected" -LogName $LogName -Level 'Info'
-        return $false
+        # Fall through to check WinHTTP proxy config as well.
     }
     catch {
         Write-LogEx -Message "Error detecting proxy configuration: $($_.Exception.Message)" -LogName $LogName -Level 'Warning'
-        return $false
     }
+
+    # Check WinHTTP proxy settings (used by services and sometimes by apps)
+    try {
+        $winhttpOutput = & netsh.exe winhttp show proxy 2>$null | Out-String
+        if ($winhttpOutput -and ($winhttpOutput -notmatch 'Direct access')) {
+            if ($winhttpOutput -match '(?im)^\s*Proxy Server(?:\(s\)| List)?\s*:\s*(?<ProxyServers>.+?)\s*$') {
+                $proxyServers = $Matches['ProxyServers'].Trim()
+                if ($proxyServers) {
+                    # Pick https= if present, else use the first entry
+                    $httpsProxy = ($proxyServers -split ';') | Where-Object { $_ -match '^https=' } | Select-Object -First 1
+                    $rawProxy = if ($httpsProxy) { ($httpsProxy -replace '^https=','') } else { ($proxyServers -split ';')[0] }
+                    if ($rawProxy) {
+                        Write-LogEx -Message "WinHTTP proxy detected: $rawProxy" -LogName $LogName -Level 'Info' -ToScreen
+                        $Script:UseSystemProxy = $true
+                        $Script:ProxyUri = if ($rawProxy -match '^[a-z][a-z0-9+.-]*://') { $rawProxy } else { "http://$rawProxy" }
+                        try {
+                            $wp = New-Object System.Net.WebProxy($Script:ProxyUri)
+                            $wp.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials
+                            [System.Net.WebRequest]::DefaultWebProxy = $wp
+                        }
+                        catch {
+                            Write-LogEx -Message "Unable to configure WinHTTP proxy $($Script:ProxyUri): $($_.Exception.Message)" -LogName $LogName -Level 'Warning'
+                            $Script:UseSystemProxy = $false
+                            $Script:ProxyUri = $null
+                            return $false
+                        }
+                        return $true
+                    }
+                }
+            }
+        }
+    } catch {
+        Write-LogEx -Message "Error checking WinHTTP proxy: $($_.Exception.Message)" -LogName $LogName -Level 'Warning'
+    }
+
+    Write-LogEx -Message "No proxy configuration detected" -LogName $LogName -Level 'Info'
+    return $false
 }
 
 function Request-ProxyCredentials {
@@ -216,7 +274,7 @@ function Request-ProxyCredentials {
     # Test connectivity without credentials first
     try {
         $TestUrl = "https://login.microsoftonline.com"
-        $Response = Invoke-WebRequest -Uri $TestUrl -Method Head -TimeoutSec 10 -UseBasicParsing -ErrorAction Stop
+        Invoke-WebRequest -Uri $TestUrl -Method Head -TimeoutSec 10 -UseBasicParsing -ErrorAction Stop | Out-Null
         Write-LogEx -Message "Proxy access successful without credentials" -LogName $LogName -Level 'Success'
         return $true
     }
@@ -260,21 +318,30 @@ function Invoke-RestMethodWithProxy {
         [string]$Method = "Get",
         [int]$TimeoutSec = 10,
         [hashtable]$Headers = @{},
-        [string]$UserAgent = "DevRegConnectivityAnalyzer/1.10"
+    [string]$UserAgent = "DevRegConnectivityAnalyzer/1.12"
     )
     
+    # Ensure we always request JSON
+    $allHeaders = @{}
+    if ($Headers) { foreach ($k in $Headers.Keys) { $allHeaders[$k] = $Headers[$k] } }
+    if (-not $allHeaders.ContainsKey('Accept')) { $allHeaders['Accept'] = 'application/json' }
+
     $InvokeParams = @{
         Uri = $Uri
         Method = $Method
         TimeoutSec = $TimeoutSec
-        Headers = $Headers
-        UserAgent = $UserAgent
+        Headers = $allHeaders
         ErrorAction = 'Stop'
     }
+    if (-not [string]::IsNullOrEmpty($UserAgent)) { $InvokeParams['UserAgent'] = $UserAgent }
     
     # Configure proxy settings if detected
     if ($Script:UseSystemProxy) {
         $InvokeParams['UseDefaultCredentials'] = $true
+        $InvokeParams['ProxyUseDefaultCredentials'] = $true
+        if ($Script:ProxyUri) {
+            $InvokeParams['Proxy'] = $Script:ProxyUri
+        }
         
         if ($Script:ProxyCredential) {
             $InvokeParams['ProxyCredential'] = $Script:ProxyCredential
@@ -291,6 +358,19 @@ function Invoke-RestMethodWithProxy {
         return $Response
     }
     catch [System.Net.WebException] {
+        # Attempt to extract HTTP status code and response body for better diagnostics
+        $httpStatus = $null; $statusDesc = $null; $respBody = $null
+        try {
+            if ($_.Exception.Response -and ($_.Exception.Response -is [System.Net.HttpWebResponse])) {
+                $httpStatus = [int]$_.Exception.Response.StatusCode
+                $statusDesc = $_.Exception.Response.StatusDescription
+                try {
+                    $rs = $_.Exception.Response.GetResponseStream()
+                    if ($rs) { $sr = New-Object System.IO.StreamReader($rs); $respBody = $sr.ReadToEnd(); $sr.Dispose(); $rs.Dispose() }
+                } catch { }
+            }
+        } catch { }
+
         if ($_.Exception.Message -match "407|Proxy Authentication Required") {
             Write-LogEx -Message "Proxy authentication failed for $Uri" -LogName $LogName -Level 'Error' -ToScreen
             throw "Proxy authentication required but credentials invalid or not provided"
@@ -300,7 +380,14 @@ function Invoke-RestMethodWithProxy {
             throw "Request timeout - check network connectivity and proxy configuration"
         }
         else {
-            Write-LogEx -Message "Web request failed for $Uri : $($_.Exception.Message)" -LogName $LogName -Level 'Error'
+            $extra = if ($httpStatus) { " (HTTP $httpStatus $statusDesc)" } else { "" }
+            if ($respBody) {
+                Write-Log -String "Response body: $respBody" -Name $LogName
+                # Also surface a truncated body to screen for quick triage
+                $snippet = if ($respBody.Length -gt 500) { $respBody.Substring(0,500) + '…' } else { $respBody }
+                Write-LogEx -Message "Response snippet: $snippet" -LogName $LogName -Level 'Warning' -ToScreen
+            }
+            Write-LogEx -Message "Web request failed for $Uri$extra : $($_.Exception.Message)" -LogName $LogName -Level 'Error'
             throw
         }
     }
@@ -336,6 +423,12 @@ function Resolve-EndpointSafely {
             Write-LogEx -Message "  [+] $Endpoint ($($DNS.Count) IPs)" -LogName $LogName -Level 'Success' -ToScreenOnly
             # Detailed info goes to log
             Write-Log -String "$Endpoint resolved successfully ($($DNS.Count) IPs): $($DNS -join ', ')" -Name $LogName
+            [void]$Script:DNSResults.Add([PSCustomObject]@{
+                Hostname     = $Endpoint
+                Resolved     = $true
+                IPAddresses  = @($DNS)
+                ErrorMessage = $null
+            })
             return $DNS
         }
         else {
@@ -347,6 +440,13 @@ function Resolve-EndpointSafely {
         Write-LogEx -Message "  [-] $Endpoint - DNS resolution failed" -LogName $LogName -Level 'Error' -ToScreenOnly
         Write-Log -String $ErrorMsg -Name $LogName -OutHost
         
+        [void]$Script:DNSResults.Add([PSCustomObject]@{
+            Hostname     = $Endpoint
+            Resolved     = $false
+            IPAddresses  = @()
+            ErrorMessage = $_.Exception.Message
+        })
+
         if ($Critical) {
             Write-Error "Critical DNS resolution failure for $Endpoint" -ErrorAction Stop
         }
@@ -367,7 +467,7 @@ function Test-TLSConnection {
         [int]$Port,
         
         [Parameter(Mandatory)]
-        [string]$Protocol,
+    [System.Security.Authentication.SslProtocols]$Protocol,
         
         [Parameter(Mandatory)]
         [string]$LogName
@@ -383,7 +483,7 @@ function Test-TLSConnection {
         
         $Stream = New-Object System.Net.Sockets.NetworkStream($SocketClient, $true)
         $SecureChannel = New-Object System.Net.Security.SslStream($Stream, $true)
-        $SecureChannel.AuthenticateAsClient($Endpoint, $null, $Protocol, $false)
+    $SecureChannel.AuthenticateAsClient($Endpoint, $null, $Protocol, $false)
         
         $Certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]$SecureChannel.RemoteCertificate
         $ConnectedCipher = [System.Security.Authentication.CipherAlgorithmType]$SecureChannel.CipherAlgorithm
@@ -391,8 +491,9 @@ function Test-TLSConnection {
         # SSL Inspection Detection
         $SSLInspectionIndicators = @()
         $ExpectedIssuers = @(
-            "Microsoft Corporation", "DigiCert", "GlobalSign", "Entrust", "Sectigo", 
-            "Let's Encrypt", "Amazon", "GoDaddy", "Symantec", "VeriSign", "Thawte"
+            "Microsoft Corporation", "DigiCert", "GlobalSign", "Entrust", "Sectigo",
+            "Let's Encrypt", "Amazon", "GoDaddy", "Symantec", "VeriSign", "Thawte",
+            "Google Trust Services", "GTS"
         )
         
         # Check for common SSL inspection indicators
@@ -411,7 +512,8 @@ function Test-TLSConnection {
             $SSLInspectionIndicators += "Certificate issued by non-standard CA (possible SSL inspection)"
         }
         
-        Write-LogEx -Message "  [+] TLS $Protocol successful" -LogName $LogName -Level 'Success' -ToScreenOnly
+    $protoName = $Protocol.ToString()
+    Write-LogEx -Message "  [+] TLS $protoName successful" -LogName $LogName -Level 'Success' -ToScreenOnly
         
         $ConnectedReport = [PSCustomObject]@{
             Hostname                = $Endpoint
@@ -425,7 +527,7 @@ function Test-TLSConnection {
             KeyLength               = $Certificate.PublicKey.Key.KeySize
             CertificateSignature    = $Certificate.SignatureAlgorithm.FriendlyName
             CipherUsed              = $ConnectedCipher
-            ProtocolVersion         = $Protocol
+            ProtocolVersion         = $protoName
             ProtocolSupported       = "True"
             SSLInspectionDetected   = if ($SSLInspectionIndicators.Count -gt 0) { "Yes" } else { "No" }
             SSLInspectionIndicators = if ($SSLInspectionIndicators.Count -gt 0) { $SSLInspectionIndicators -join "; " } else { "None" }
@@ -437,6 +539,26 @@ function Test-TLSConnection {
         }
         Write-Log -String "+++++++++++++++++++++++++++++++++++ CERTIFICATE DETAILS +++++++++++++++++++++++++++++++++++++++++++++" -Name $LogName
         
+        [void]$Script:TLSResults.Add([PSCustomObject]@{
+            Hostname                = $Endpoint
+            IPAddress               = $IPAddress
+            Port                    = $Port
+            Protocol                = $protoName
+            Supported               = $true
+            Certificate             = $Certificate.Subject
+            Issuer                  = $Certificate.Issuer
+            Thumbprint              = $Certificate.Thumbprint
+            CertExpires             = $Certificate.NotAfter
+            KeyLength               = $Certificate.PublicKey.Key.KeySize
+            CertificateSignature    = $Certificate.SignatureAlgorithm.FriendlyName
+            CipherUsed              = $ConnectedCipher.ToString()
+            SSLInspectionDetected   = ($SSLInspectionIndicators.Count -gt 0)
+            SSLInspectionIndicators = if ($SSLInspectionIndicators.Count -gt 0) { $SSLInspectionIndicators -join "; " } else { $null }
+            ErrorCategory           = $null
+            ErrorMessage            = $null
+            TroubleshootingTip      = $null
+        })
+
         # Alert if SSL inspection is detected
         if ($SSLInspectionIndicators.Count -gt 0) {
             Write-LogEx -Message "    [!] SSL Inspection detected: $($SSLInspectionIndicators -join ', ')" -LogName $LogName -Level 'Warning' -ToScreen
@@ -519,7 +641,7 @@ function Test-TLSConnection {
         }
         
         # Enhanced screen output with SSL inspection warning
-        $DisplayMessage = "  [-] TLS $Protocol failed: $FriendlyMessage"
+    $DisplayMessage = "  [-] TLS $($Protocol.ToString()) failed: $FriendlyMessage"
         if ($SSLInspectionIndicators.Count -gt 0) {
             $DisplayMessage += " [SSL INSPECTION SUSPECTED]"
         }
@@ -546,6 +668,26 @@ function Test-TLSConnection {
         }
         Write-Log -String "+++++++++++++++++++++++++++++++++++ TLS FAILURE DETAILS +++++++++++++++++++++++++++++++++++++++++++++" -Name $LogName -OutHost
         
+        [void]$Script:TLSResults.Add([PSCustomObject]@{
+            Hostname                = $Endpoint
+            IPAddress               = $IPAddress
+            Port                    = $Port
+            Protocol                = $Protocol.ToString()
+            Supported               = $false
+            Certificate             = $null
+            Issuer                  = $null
+            Thumbprint              = $null
+            CertExpires             = $null
+            KeyLength               = $null
+            CertificateSignature    = $null
+            CipherUsed              = $null
+            SSLInspectionDetected   = ($SSLInspectionIndicators.Count -gt 0)
+            SSLInspectionIndicators = if ($SSLInspectionIndicators.Count -gt 0) { $SSLInspectionIndicators -join "; " } else { $null }
+            ErrorCategory           = $ErrorCategory
+            ErrorMessage            = $FriendlyMessage
+            TroubleshootingTip      = $TroubleshootingTip
+        })
+
         # Additional SSL inspection guidance
         if ($SSLInspectionIndicators.Count -gt 0) {
             Write-Log -String "SSL INSPECTION DETECTED - Consider bypassing SSL inspection for Microsoft Entra endpoints" -Name $LogName -OutHost
@@ -592,6 +734,52 @@ function Add-EndpointToHashtable {
     }
 }
 
+function Add-PortResult {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Endpoint,
+
+        [Parameter(Mandatory)]
+        [string]$IPAddress,
+
+        [Parameter(Mandatory)]
+        [int]$Port,
+
+        [Parameter(Mandatory)]
+        [ValidateSet('Open', 'Closed', 'Timeout', 'Error')]
+        [string]$Status,
+
+        [long]$ElapsedMs = 0,
+
+        [string]$Detail
+    )
+
+    [void]$Script:PortResults.Add([PSCustomObject]@{
+        Hostname  = $Endpoint
+        IPAddress = $IPAddress
+        Port      = $Port
+        Status    = $Status
+        ElapsedMs = $ElapsedMs
+        Detail    = $Detail
+    })
+}
+
+function Get-CertNamePart {
+    [CmdletBinding()]
+    param(
+        [string]$DistinguishedName,
+        [string]$Part = 'CN'
+    )
+
+    if ([string]::IsNullOrWhiteSpace($DistinguishedName)) { return 'Unknown' }
+
+    $Match = [regex]::Match($DistinguishedName, "(?:^|,)\s*$Part=(?<value>""[^""]*""|[^,]+)")
+    if ($Match.Success) { return $Match.Groups['value'].Value.Trim(' "') }
+
+    return $DistinguishedName
+}
+
 function Test-SingleConnection {
     [CmdletBinding()]
     param(
@@ -616,31 +804,48 @@ function Test-SingleConnection {
     
     $TCPClient = $null
     $PortStatus = "Closed"
+    $Stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     
     try {
         $TCPClient = New-Object System.Net.Sockets.TcpClient
         $ConnectTask = $TCPClient.ConnectAsync($IPAddress, $Port)
         $PortCheck = $ConnectTask.Wait($Timeout)
+        $Stopwatch.Stop()
         
         if ($PortCheck -and $TCPClient.Connected) {
             $PortStatus = "Open"
             Write-LogEx -Message "[+] $Endpoint ($IPAddress) - Port $Port Open" -LogName $LogName -Level 'Success' -ToScreenOnly
             Write-Log -String "Port $Port for $Endpoint IP Address $IPAddress is Open" -Name $LogName
+            Add-PortResult -Endpoint $Endpoint -IPAddress $IPAddress -Port $Port -Status 'Open' -ElapsedMs $Stopwatch.ElapsedMilliseconds
         }
         else {
+            if (-not $PortCheck) {
+                $FailStatus = 'Timeout'
+                $FailDetail = "No response within ${Timeout}ms"
+            }
+            else {
+                $FailStatus = 'Closed'
+                $FailDetail = "Connection refused or closed by remote host"
+            }
             Write-LogEx -Message "[-] $Endpoint ($IPAddress) - Port $Port Closed/Unreachable" -LogName $LogName -Level 'Failure' -ToScreen
             Write-Log -String "Connection timeout for $Endpoint IP Address: $IPAddress" -Name $LogName -OutHost
+            Add-PortResult -Endpoint $Endpoint -IPAddress $IPAddress -Port $Port -Status $FailStatus -ElapsedMs $Stopwatch.ElapsedMilliseconds -Detail $FailDetail
             return $false
         }
     }
     catch [System.TimeoutException] {
+        $Stopwatch.Stop()
         Write-LogEx -Message "[-] $Endpoint ($IPAddress) - Connection timeout" -LogName $LogName -Level 'Failure' -ToScreen
         Write-Log -String "Timed out attempting to connect to $Endpoint IP Address $IPAddress" -Name $LogName -OutHost
+        Add-PortResult -Endpoint $Endpoint -IPAddress $IPAddress -Port $Port -Status 'Timeout' -ElapsedMs $Stopwatch.ElapsedMilliseconds -Detail $_.Exception.Message
         return $false
     }
     catch {
+        $Stopwatch.Stop()
         Write-LogEx -Message "[-] $Endpoint ($IPAddress) - Connection error: $($_.Exception.Message)" -LogName $LogName -Level 'Failure' -ToScreen
         Write-Log -String "Connection error for $Endpoint IP Address $IPAddress : $($_.Exception.Message)" -Name $LogName -OutHost
+        $InnerMessage = if ($_.Exception.InnerException) { $_.Exception.InnerException.Message } else { $_.Exception.Message }
+        Add-PortResult -Endpoint $Endpoint -IPAddress $IPAddress -Port $Port -Status 'Error' -ElapsedMs $Stopwatch.ElapsedMilliseconds -Detail $InnerMessage
         return $false
     }
     finally {
@@ -811,6 +1016,10 @@ $Script:CommercialEndpoints = @('login.microsoftonline.com', 'device.login.micro
 $Script:WindowsHelloEndpoints = @('account.live.com', 'aadcdn.msftauth.net', 'aadcdn.msauth.net')
 $Script:GovEndpoints = @('login.microsoftonline.us', 'device.login.microsoftonline.us', 'enterpriseregistration.microsoftonline.us')
 $Script:GovWindowsHelloEndpoints = @('fp-afd.azurefd.us', 'account.live.com', 'acctcdn.msauth.net', 'aadcdn.msauthimages.us')
+# Cross-device passkey (caBLE / FIDO2 hybrid transport) tunnel service endpoint.
+# Required for Android cross-device passkey authentication flows (QR-code / hybrid).
+# Reference: used by the caBLE / hybrid transport for cross-device FIDO2 sign-in.
+$Script:PasskeyEndpoints = @('cable.ua5v.com')
 
 $Script:IPHashtable = @{}
 $Script:PortsClosed = @{}
@@ -880,7 +1089,18 @@ function Get-Commercial {
             }
         }
     }
-    
+
+    Write-LogEx -Message "`n--- Cross-Device Passkey (caBLE) Endpoints ---" -LogName $LogName -Level 'Info' -ToScreenOnly
+    foreach ($PKEndpoint in $Script:PasskeyEndpoints) {
+        $DNS = Resolve-EndpointSafely -Endpoint $PKEndpoint -LogName $LogName
+        if ($DNS) {
+            Add-EndpointToHashtable -Endpoint $PKEndpoint -IPAddresses $DNS -HashTable $Script:IPHashtable
+        }
+        else {
+            Write-LogEx -Message "  [!] $PKEndpoint unreachable via DNS - cross-device passkey sign-in from Android devices will NOT work." -LogName $LogName -Level 'Warning' -ToScreen
+        }
+    }
+
     Write-LogEx -Message "`nEndpoint resolution complete. Total: $($Script:IPHashtable.Keys.Count) endpoints" -LogName $LogName -Level 'Success' -ToScreenOnly
     Test-Connectivity -LogName $LogName
 }
@@ -920,7 +1140,18 @@ function Get-USGov {
             }
         }
     }
-    
+
+    Write-LogEx -Message "`n--- Cross-Device Passkey (caBLE) Endpoints ---" -LogName $LogName -Level 'Info' -ToScreenOnly
+    foreach ($PKEndpoint in $Script:PasskeyEndpoints) {
+        $DNS = Resolve-EndpointSafely -Endpoint $PKEndpoint -LogName $LogName
+        if ($DNS) {
+            Add-EndpointToHashtable -Endpoint $PKEndpoint -IPAddresses $DNS -HashTable $Script:IPHashtable
+        }
+        else {
+            Write-LogEx -Message "  [!] $PKEndpoint unreachable via DNS - cross-device passkey sign-in from Android devices will NOT work." -LogName $LogName -Level 'Warning' -ToScreen
+        }
+    }
+
     Write-LogEx -Message "`nEndpoint resolution complete. Total: $($Script:IPHashtable.Keys.Count) endpoints" -LogName $LogName -Level 'Success' -ToScreenOnly
     Test-Connectivity -LogName $LogName
 }
@@ -959,12 +1190,12 @@ function Get-TenantInfo {
     
     $TenantIDInfo = ($TenantInfo.authorization_endpoint).Split("/")
     $TenantID = $TenantIDInfo[3]
-    $CloudInstance = $TenantInfo.cloud_instance_name
-    $TenantCloud = $TenantInfo.tenant_region_scope
+    $Script:CloudInstance = $TenantInfo.cloud_instance_name
+    $Script:TenantCloud = $TenantInfo.tenant_region_scope
     
     Write-Log -String "Tenant ID: $TenantID" -Name $LogName -OutHost
-    Write-Log -String "Cloud Instance: $CloudInstance" -Name $LogName -OutHost
-    Write-Log -String "Tenant Cloud: $TenantCloud" -Name $LogName -OutHost
+    Write-Log -String "Cloud Instance: $Script:CloudInstance" -Name $LogName -OutHost
+    Write-Log -String "Tenant Cloud: $Script:TenantCloud" -Name $LogName -OutHost
     
     $HRDUrl = "https://login.microsoftonline.com/getuserrealm.srf?json=1&login=$Script:TenantDomain"
     try {
@@ -1001,7 +1232,7 @@ function Get-TenantInfo {
     $HostnameRegex = "^(?=.{1,255}$)[0-9A-Za-z](?:(?:[0-9A-Za-z]|-){0,61}[0-9A-Za-z])?(?:\.[0-9A-Za-z](?:(?:[0-9A-Za-z]|-){0,61}[0-9A-Za-z])?)*\.?$"
     $AdditionalEndpoints = ($TempArray | Select-String -Pattern $HostnameRegex).Matches.Value | Select-Object -Unique
     
-    switch ($TenantCloud) {
+    switch ($Script:TenantCloud) {
         { $_ -in @("USG", "USGov") } {
             $Script:GovEndpoints += $AdditionalEndpoints
             Write-LogEx -Message "Tenant is in $TenantCloud, calling Get-USGov function" -LogName $LogName -Level 'Info' -ToScreen
@@ -1012,6 +1243,313 @@ function Get-TenantInfo {
             Write-LogEx -Message "Tenant is in Commercial Cloud, calling Get-Commercial function" -LogName $LogName -Level 'Info' -ToScreen
             Get-Commercial -LogName $LogName
         }
+    }
+}
+
+function Format-TlsProtocolName {
+    [CmdletBinding()]
+    param([string]$Protocol)
+
+    switch ($Protocol) {
+        'Tls13' { return 'TLS 1.3' }
+        'Tls12' { return 'TLS 1.2' }
+        'Tls11' { return 'TLS 1.1' }
+        'Tls'   { return 'TLS 1.0' }
+        default { return $Protocol }
+    }
+}
+
+function Get-TruncatedText {
+    [CmdletBinding()]
+    param(
+        [string]$Text,
+        [int]$MaxLength = 60
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Text)) { return '' }
+    $Clean = ($Text -replace '\s+', ' ').Trim()
+    if ($Clean.Length -le $MaxLength) { return $Clean }
+    return $Clean.Substring(0, $MaxLength - 3) + '...'
+}
+
+function Get-ConnectivitySummaryContent {
+    [CmdletBinding()]
+    param()
+
+    $Content = New-Object System.Collections.ArrayList
+
+    function Add-SummaryLine {
+        param(
+            [string]$Text = '',
+            [string]$Color = 'Gray'
+        )
+        [void]$Content.Add([PSCustomObject]@{ Text = $Text; Color = $Color })
+    }
+
+    function Add-SummaryTable {
+        param([object[]]$Rows)
+
+        $Rendered = ($Rows | Format-Table -AutoSize | Out-String -Width 500) -split "`r?`n"
+        foreach ($Row in $Rendered) {
+            if ($Row.Trim() -ne '') { Add-SummaryLine -Text $Row.TrimEnd() -Color 'Gray' }
+        }
+    }
+
+    $Divider = '=' * 100
+
+    # ---------------- Header ----------------
+    Add-SummaryLine
+    Add-SummaryLine -Text $Divider -Color 'Cyan'
+    Add-SummaryLine -Text '                     CONNECTIVITY ANALYSIS SUMMARY - USER CONTEXT' -Color 'Cyan'
+    Add-SummaryLine -Text $Divider -Color 'Cyan'
+
+    $Duration = (Get-Date) - $Script:ScriptStartTime
+    Add-SummaryLine -Text ("Generated       : {0}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+    Add-SummaryLine -Text ("Duration        : {0:hh\:mm\:ss}" -f $Duration)
+    Add-SummaryLine -Text ("Computer / User : {0} / {1}\{2}" -f $env:COMPUTERNAME, $env:USERDOMAIN, $env:USERNAME)
+    Add-SummaryLine -Text ("Log file        : {0}" -f (Join-Path $LogPath $Script:Logname))
+    Add-SummaryLine -Text ("Port tested     : {0}" -f $Port)
+    Add-SummaryLine -Text ("Connect timeout : {0} ms" -f $ConnectionTimeout)
+
+    if ($Script:UseSystemProxy) {
+        $ProxyDisplay = if ($Script:ProxyUri) { $Script:ProxyUri } else { 'System configured proxy' }
+        $ProxyAuth = if ($Script:ProxyCredential) { 'supplied credentials' } else { 'default credentials' }
+        Add-SummaryLine -Text ("Proxy           : {0} ({1})" -f $ProxyDisplay, $ProxyAuth) -Color 'Yellow'
+    }
+    else {
+        Add-SummaryLine -Text 'Proxy           : None detected (direct connection)'
+    }
+
+    # ---------------- Aggregates ----------------
+    $ResolvedHosts = @($Script:DNSResults | Where-Object { $_.Resolved } | Select-Object -ExpandProperty Hostname -Unique)
+    $DNSFailures = @($Script:DNSResults | Where-Object { -not $_.Resolved } | Group-Object Hostname | ForEach-Object { $_.Group[0] })
+
+    $OpenPorts = @($Script:PortResults | Where-Object { $_.Status -eq 'Open' })
+    $FailedPorts = @($Script:PortResults | Where-Object { $_.Status -ne 'Open' })
+    $TimedOut = @($FailedPorts | Where-Object { $_.Status -eq 'Timeout' })
+    $Refused = @($FailedPorts | Where-Object { $_.Status -eq 'Closed' })
+    $PortErrors = @($FailedPorts | Where-Object { $_.Status -eq 'Error' })
+
+    $TLSSuccess = @($Script:TLSResults | Where-Object { $_.Supported })
+    $TLSFailed = @($Script:TLSResults | Where-Object { -not $_.Supported })
+    $InspectedResults = @($Script:TLSResults | Where-Object { $_.SSLInspectionDetected })
+
+    # Host/IP pairs that completed at least one successful TLS handshake
+    $TLSSuccessKeys = @{}
+    foreach ($Item in $TLSSuccess) { $TLSSuccessKeys["$($Item.Hostname)|$($Item.IPAddress)"] = $true }
+
+    $InspectedEndpointCount = @($InspectedResults | Group-Object Hostname, IPAddress).Count
+
+    Add-SummaryLine
+    Add-SummaryLine -Text '--- OVERALL RESULTS ---' -Color 'White'
+    Add-SummaryLine -Text ("{0,-30}: {1}" -f 'Hostnames resolved', $ResolvedHosts.Count)
+    Add-SummaryLine -Text ("{0,-30}: {1}" -f 'DNS resolution failures', $DNSFailures.Count) -Color $(if ($DNSFailures.Count -gt 0) { 'Red' } else { 'Green' })
+    Add-SummaryLine -Text ("{0,-30}: {1}" -f 'Host/IP pairs tested', $Script:PortResults.Count)
+    Add-SummaryLine -Text ("{0,-30}: {1}" -f "  Port $Port reachable", $OpenPorts.Count) -Color $(if ($OpenPorts.Count -gt 0) { 'Green' } else { 'Red' })
+    Add-SummaryLine -Text ("{0,-30}: {1}" -f '  Connection timeouts', $TimedOut.Count) -Color $(if ($TimedOut.Count -gt 0) { 'Red' } else { 'Green' })
+    Add-SummaryLine -Text ("{0,-30}: {1}" -f '  Connections refused/closed', $Refused.Count) -Color $(if ($Refused.Count -gt 0) { 'Red' } else { 'Green' })
+    if ($PortErrors.Count -gt 0) {
+        Add-SummaryLine -Text ("{0,-30}: {1}" -f '  Connection errors', $PortErrors.Count) -Color 'Red'
+    }
+    Add-SummaryLine -Text ("{0,-30}: {1}" -f 'TLS handshakes succeeded', $TLSSuccess.Count) -Color $(if ($TLSSuccess.Count -gt 0) { 'Green' } else { 'Red' })
+    Add-SummaryLine -Text ("{0,-30}: {1}" -f 'TLS handshakes failed', $TLSFailed.Count) -Color $(if ($TLSFailed.Count -gt 0) { 'Yellow' } else { 'Green' })
+    Add-SummaryLine -Text ("{0,-30}: {1}" -f 'Endpoints showing inspection', $InspectedEndpointCount) -Color $(if ($InspectedEndpointCount -gt 0) { 'Yellow' } else { 'Green' })
+
+    # ---------------- Successful connections ----------------
+    Add-SummaryLine
+    Add-SummaryLine -Text '--- SUCCESSFUL CONNECTIONS (hostname, IP, port, TLS, certificate) ---' -Color 'Green'
+
+    if ($TLSSuccess.Count -eq 0) {
+        Add-SummaryLine -Text '  None - no endpoint completed a TLS handshake.' -Color 'Red'
+    }
+    else {
+        $SuccessRows = $TLSSuccess | Group-Object Hostname, IPAddress | ForEach-Object {
+            $Items = $_.Group
+            $First = $Items[0]
+            [PSCustomObject][ordered]@{
+                Hostname      = $First.Hostname
+                'IP Address'  = $First.IPAddress
+                Port          = $First.Port
+                'TLS'         = (($Items | ForEach-Object { Format-TlsProtocolName -Protocol $_.Protocol } | Sort-Object -Unique) -join ', ')
+                Cipher        = $First.CipherUsed
+                'Certificate' = Get-CertNamePart -DistinguishedName $First.Certificate
+                'Issued By'   = Get-CertNamePart -DistinguishedName $First.Issuer
+                'Expires'     = if ($First.CertExpires) { ([datetime]$First.CertExpires).ToString('yyyy-MM-dd') } else { 'Unknown' }
+                'Inspected'   = if ($Items | Where-Object { $_.SSLInspectionDetected }) { 'YES' } else { 'No' }
+            }
+        } | Sort-Object Hostname, 'IP Address'
+
+        Add-SummaryTable -Rows $SuccessRows
+    }
+
+    # ---------------- Certificates presented ----------------
+    if ($TLSSuccess.Count -gt 0) {
+        Add-SummaryLine
+        Add-SummaryLine -Text '--- CERTIFICATES PRESENTED ---' -Color 'White'
+
+        $CertRows = $TLSSuccess | Group-Object Hostname, Thumbprint | ForEach-Object {
+            $First = $_.Group[0]
+            [PSCustomObject][ordered]@{
+                Hostname     = $First.Hostname
+                Subject      = Get-TruncatedText -Text $First.Certificate -MaxLength 55
+                Issuer       = Get-TruncatedText -Text $First.Issuer -MaxLength 55
+                'Key Size'   = $First.KeyLength
+                'Signature'  = $First.CertificateSignature
+                'Valid Thru' = if ($First.CertExpires) { ([datetime]$First.CertExpires).ToString('yyyy-MM-dd') } else { 'Unknown' }
+                Thumbprint   = $First.Thumbprint
+            }
+        } | Sort-Object Hostname
+
+        Add-SummaryTable -Rows $CertRows
+    }
+
+    # ---------------- Connection failures ----------------
+    Add-SummaryLine
+    Add-SummaryLine -Text '--- CONNECTION FAILURES (timeouts / refused / unreachable) ---' -Color 'Red'
+
+    if ($FailedPorts.Count -eq 0) {
+        Add-SummaryLine -Text ("  None - port {0} was reachable on every resolved IP address." -f $Port) -Color 'Green'
+    }
+    else {
+        $FailureRows = $FailedPorts | ForEach-Object {
+            [PSCustomObject][ordered]@{
+                Hostname     = $_.Hostname
+                'IP Address' = $_.IPAddress
+                Port         = $_.Port
+                Status       = $_.Status
+                'Elapsed ms' = $_.ElapsedMs
+                Detail       = Get-TruncatedText -Text $_.Detail -MaxLength 55
+            }
+        } | Sort-Object Hostname, 'IP Address'
+
+        Add-SummaryTable -Rows $FailureRows
+    }
+
+    # ---------------- TLS handshake failures ----------------
+    if ($TLSFailed.Count -gt 0) {
+        Add-SummaryLine
+        Add-SummaryLine -Text '--- TLS HANDSHAKE FAILURES ---' -Color 'Yellow'
+
+        $TLSFailureRows = $TLSFailed | ForEach-Object {
+            $HadSuccess = $TLSSuccessKeys.ContainsKey("$($_.Hostname)|$($_.IPAddress)")
+            [PSCustomObject][ordered]@{
+                Hostname     = $_.Hostname
+                'IP Address' = $_.IPAddress
+                Protocol     = Format-TlsProtocolName -Protocol $_.Protocol
+                Category     = $_.ErrorCategory
+                Reason       = Get-TruncatedText -Text $_.ErrorMessage -MaxLength 45
+                Impact       = if ($HadSuccess) { 'Info (another TLS version worked)' } else { 'CRITICAL (no TLS version worked)' }
+            }
+        } | Sort-Object Impact, Hostname, 'IP Address'
+
+        Add-SummaryTable -Rows $TLSFailureRows
+        Add-SummaryLine -Text '  Note: a failure is only critical when no TLS version succeeded for that host/IP.' -Color 'Gray'
+    }
+
+    # ---------------- TLS inspection ----------------
+    Add-SummaryLine
+    Add-SummaryLine -Text '--- TLS/SSL INSPECTION FINDINGS ---' -Color 'Yellow'
+
+    if ($InspectedResults.Count -eq 0) {
+        Add-SummaryLine -Text '  None - no evidence of TLS interception was found.' -Color 'Green'
+    }
+    else {
+        $InspectionRows = $InspectedResults | Group-Object Hostname, IPAddress | ForEach-Object {
+            $First = $_.Group[0]
+            [PSCustomObject][ordered]@{
+                Hostname     = $First.Hostname
+                'IP Address' = $First.IPAddress
+                'Issued By'  = if ($First.Issuer) { Get-CertNamePart -DistinguishedName $First.Issuer } else { 'No certificate returned' }
+                Indicators   = Get-TruncatedText -Text $First.SSLInspectionIndicators -MaxLength 70
+            }
+        } | Sort-Object Hostname, 'IP Address'
+
+        Add-SummaryTable -Rows $InspectionRows
+        Add-SummaryLine -Text '  Microsoft Entra device registration endpoints should be exempt from TLS inspection.' -Color 'Yellow'
+    }
+
+    # ---------------- DNS failures ----------------
+    if ($DNSFailures.Count -gt 0) {
+        Add-SummaryLine
+        Add-SummaryLine -Text '--- DNS RESOLUTION FAILURES ---' -Color 'Red'
+
+        $DNSRows = $DNSFailures | ForEach-Object {
+            [PSCustomObject][ordered]@{
+                Hostname = $_.Hostname
+                Reason   = Get-TruncatedText -Text $_.ErrorMessage -MaxLength 70
+            }
+        } | Sort-Object Hostname
+
+        Add-SummaryTable -Rows $DNSRows
+    }
+
+    # ---------------- Endpoints requiring attention ----------------
+    $ProblemHosts = New-Object System.Collections.ArrayList
+    foreach ($Name in @($FailedPorts | Select-Object -ExpandProperty Hostname -Unique)) {
+        $ReachableIPs = @($OpenPorts | Where-Object { $_.Hostname -eq $Name })
+        $Reason = if ($ReachableIPs.Count -eq 0) { 'All resolved IPs unreachable' } else { 'Some IPs unreachable' }
+        [void]$ProblemHosts.Add([PSCustomObject][ordered]@{ Hostname = $Name; Issue = $Reason })
+    }
+    foreach ($Name in @($DNSFailures | Select-Object -ExpandProperty Hostname -Unique)) {
+        [void]$ProblemHosts.Add([PSCustomObject][ordered]@{ Hostname = $Name; Issue = 'DNS resolution failed' })
+    }
+    foreach ($Name in @($TLSFailed | Select-Object -ExpandProperty Hostname -Unique)) {
+        $HostSucceeded = @($TLSSuccess | Where-Object { $_.Hostname -eq $Name })
+        if ($HostSucceeded.Count -eq 0) {
+            [void]$ProblemHosts.Add([PSCustomObject][ordered]@{ Hostname = $Name; Issue = 'No TLS version negotiated' })
+        }
+    }
+
+    Add-SummaryLine
+    if ($ProblemHosts.Count -eq 0) {
+        Add-SummaryLine -Text '--- ENDPOINTS REQUIRING ATTENTION ---' -Color 'Green'
+        Add-SummaryLine -Text '  None - all endpoints resolved, connected, and negotiated TLS successfully.' -Color 'Green'
+    }
+    else {
+        Add-SummaryLine -Text '--- ENDPOINTS REQUIRING ATTENTION ---' -Color 'Red'
+        Add-SummaryTable -Rows ($ProblemHosts | Sort-Object Hostname, Issue -Unique)
+    }
+
+    Add-SummaryLine
+    Add-SummaryLine -Text $Divider -Color 'Cyan'
+    Add-SummaryLine -Text 'Full per-endpoint detail remains in the log file listed above.' -Color 'Cyan'
+    Add-SummaryLine -Text $Divider -Color 'Cyan'
+    Add-SummaryLine
+
+    return $Content
+}
+
+function Write-ConnectivitySummary {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$LogName,
+
+        [switch]$ToScreen,
+        [switch]$ToLog
+    )
+
+    if (-not $ToScreen -and -not $ToLog) {
+        $ToScreen = $true
+        $ToLog = $true
+    }
+
+    try {
+        $Content = Get-ConnectivitySummaryContent
+
+        if ($ToLog) {
+            $LogFilePath = Join-Path $LogPath $LogName
+            ($Content | ForEach-Object { $_.Text }) | Out-File -FilePath $LogFilePath -Append -Confirm:$false
+        }
+
+        if ($ToScreen) {
+            foreach ($Line in $Content) {
+                Write-Host $Line.Text -ForegroundColor $Line.Color
+            }
+        }
+    }
+    catch {
+        Write-LogEx -Message "Unable to build connectivity summary: $($_.Exception.Message)" -LogName $LogName -Level 'Warning' -ToScreen
     }
 }
 
@@ -1029,8 +1567,11 @@ function Test-Connectivity {
     $Json | Out-File -FilePath $JsonPath
     Write-LogEx -Message "IP mappings saved to: $JsonPath" -LogName $LogName -Level 'Success'
     
-    $Protocols = [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12, [Net.SecurityProtocolType]::Tls13
-    $ProtocolArray = $Protocols -split ","
+    # Test TLS protocols used by Microsoft services. Prefer TLS 1.2 and include TLS 1.3 when supported by the platform/runtime.
+    $ProtocolArray = @([System.Security.Authentication.SslProtocols]::Tls12)
+    if ([System.Enum]::IsDefined([System.Security.Authentication.SslProtocols], 'Tls13')) {
+        $ProtocolArray += [System.Security.Authentication.SslProtocols]::Tls13
+    }
     
     $SuccessfulConnections = 0
     $FailedConnections = 0
@@ -1068,10 +1609,27 @@ function Test-Connectivity {
             Write-LogEx -Message "  [-] $Endpoint ($($Script:PortsClosed[$Endpoint].Count) IPs failed)" -LogName $LogName -Level 'Warning' -ToScreenOnly
             Write-Log -String "$Endpoint - Port $Port closed for IPs: $($Script:PortsClosed[$Endpoint] -join ', ')" -Name $LogName -OutHost
         }
+
+        # Emit caveats for specific endpoints that impact particular scenarios.
+        foreach ($PKEndpoint in $Script:PasskeyEndpoints) {
+            if ($Script:PortsClosed.ContainsKey($PKEndpoint)) {
+                Write-LogEx -Message "`n[CAVEAT] $PKEndpoint is blocked or unreachable." -LogName $LogName -Level 'Warning' -ToScreen
+                Write-LogEx -Message "         Cross-device passkey (caBLE / FIDO2 hybrid transport) sign-in from Android" -LogName $LogName -Level 'Warning' -ToScreen
+                Write-LogEx -Message "         devices will NOT work until this endpoint is reachable over TCP 443." -LogName $LogName -Level 'Warning' -ToScreen
+                Write-LogEx -Message "         Allow outbound HTTPS to cable.ua5v.com (and bypass SSL/TLS inspection for it)." -LogName $LogName -Level 'Warning' -ToScreen
+            }
+        }
     }
     
     Write-LogEx -Message "`n=== Creating SYSTEM Context Task ===" -LogName $LogName -Level 'Info' -ToScreenOnly
+
+    # Write the summary to the log before Set-Task so it is captured in the log archive
+    Write-ConnectivitySummary -LogName $LogName -ToLog
+
     Set-Task -LogName $LogName
+
+    # Display the summary last so it is the final thing on screen
+    Write-ConnectivitySummary -LogName $LogName -ToScreen
 }
 
 function Set-Task {
@@ -1215,7 +1773,7 @@ function Set-Task {
 
 function Main {
     try {
-        Write-LogEx -Message "Starting DevRegConnectivityAnalyzer v1.10" -LogName $Script:Logname -Level 'Info' -ToScreen
+        Write-LogEx -Message "Starting DevRegConnectivityAnalyzer v1.12" -LogName $Script:Logname -Level 'Info' -ToScreen
         
         # Initialize proxy configuration
         Write-LogEx -Message "`n=== Proxy Configuration Check ===" -LogName $Script:Logname -Level 'Info' -ToScreenOnly
