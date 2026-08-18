@@ -34,6 +34,9 @@ SOFTWARE.
         8/18/2026 - 1.11 Added an end-of-run connectivity analysis summary covering connection timeouts,
                   reachable endpoints with IP/port, certificates presented, TLS versions negotiated,
                   and TLS inspection findings. Written to both the console and the log file.
+        8/18/2026 - 1.12 Added AD FS federation endpoint probing under SYSTEM context, using federation
+                  details handed over from the main script via FederationInfo.json. Detects proxy 407
+                  rejections of the machine account, a common device registration only failure.
 
 .SYNOPSIS
 SYSTEM context connectivity analyzer for Microsoft Entra device registration endpoints.
@@ -80,6 +83,8 @@ $Script:ProxyConfig = @{}
 # Result collections used to build the end-of-run summary report
 $Script:PortResults = New-Object System.Collections.ArrayList
 $Script:TLSResults = New-Object System.Collections.ArrayList
+$Script:FederationResults = New-Object System.Collections.ArrayList
+$Script:FederationInfo = $null
 $Script:ScriptStartTime = Get-Date
 
 $Logname = 'SYSTEM-DevRegConAnalyzer.log'
@@ -342,6 +347,26 @@ function Initialize-Script {
         Write-Host "Loaded $($IPHashtable.Keys.Count) endpoints for SYSTEM context testing" -ForegroundColor Green
         Write-LogEx -Message "Loaded $($IPHashtable.Keys.Count) endpoints for testing" -LogName $Logname -Level 'Success'
         
+        # Federation details are optional - only present when the tenant is federated
+        $FederationJsonPath = Join-Path $Script:ScriptDirectory "FederationInfo.json"
+        if (Test-Path $FederationJsonPath) {
+            try {
+                $Script:FederationInfo = Get-Content $FederationJsonPath -Raw -ErrorAction Stop | ConvertFrom-Json
+                if ($Script:FederationInfo.IsAdfs) {
+                    Write-Host "Federated tenant using AD FS: $($Script:FederationInfo.Hostname)" -ForegroundColor Yellow
+                    Write-LogEx -Message "Federated tenant using AD FS: $($Script:FederationInfo.Hostname)" -LogName $Logname -Level 'Info'
+                }
+                else {
+                    Write-Host "Federated tenant using a non-AD FS identity provider: $($Script:FederationInfo.Hostname)" -ForegroundColor Yellow
+                    Write-LogEx -Message "Federated tenant using a non-AD FS identity provider: $($Script:FederationInfo.Hostname)" -LogName $Logname -Level 'Info'
+                }
+            }
+            catch {
+                Write-LogEx -Message "Unable to read federation details: $($_.Exception.Message)" -LogName $Logname -Level 'Warning'
+                $Script:FederationInfo = $null
+            }
+        }
+        
         # Log execution context
         $WhoCheck = [System.Security.Principal.WindowsIdentity]::GetCurrent()
         Write-Host "Execution context: $($WhoCheck.Name)" -ForegroundColor Yellow
@@ -429,6 +454,138 @@ function Get-TruncatedText {
     $Clean = ($Text -replace '\s+', ' ').Trim()
     if ($Clean.Length -le $MaxLength) { return $Clean }
     return $Clean.Substring(0, $MaxLength - 3) + '...'
+}
+
+function Test-AdfsEndpointPath {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Uri,
+
+        [int]$TimeoutSec = 15
+    )
+
+    $RequestParams = @{
+        Uri             = $Uri
+        Method          = 'Get'
+        TimeoutSec      = $TimeoutSec
+        UseBasicParsing = $true
+        ErrorAction     = 'Stop'
+    }
+
+    # Route through the SYSTEM proxy using machine account credentials, but never send
+    # user credentials to the STS - an unanswered 401 is what proves the endpoint exists.
+    if ($Script:ProxyConfig.Enabled -and $Script:ProxyConfig.Server) {
+        if ($Script:ProxyConfig.Server -match '^([^:]+):(\d+)$') {
+            $ProxyUri = "http://$($Script:ProxyConfig.Server)"
+        }
+        else {
+            $ProxyUri = "http://$($Script:ProxyConfig.Server):8080"
+        }
+
+        $RequestParams['Proxy'] = $ProxyUri
+        if ($Script:ProxyConfig.UseSystemDefault) {
+            $RequestParams['ProxyUseDefaultCredentials'] = $true
+        }
+    }
+
+    try {
+        $Response = Invoke-WebRequest @RequestParams
+        return [PSCustomObject]@{ StatusCode = [int]$Response.StatusCode; Detail = $null; Reached = $true }
+    }
+    catch [System.Net.WebException] {
+        $StatusCode = $null
+        if ($_.Exception.Response -and ($_.Exception.Response -is [System.Net.HttpWebResponse])) {
+            $StatusCode = [int]$_.Exception.Response.StatusCode
+        }
+
+        if ($StatusCode) {
+            return [PSCustomObject]@{ StatusCode = $StatusCode; Detail = $null; Reached = $true }
+        }
+
+        return [PSCustomObject]@{ StatusCode = $null; Detail = $_.Exception.Message; Reached = $false }
+    }
+    catch {
+        return [PSCustomObject]@{ StatusCode = $null; Detail = $_.Exception.Message; Reached = $false }
+    }
+}
+
+function Test-AdfsFederationEndpoints {
+    [CmdletBinding()]
+    param()
+
+    if (-not $Script:FederationInfo) { return }
+
+    if (-not $Script:FederationInfo.IsAdfs) {
+        Write-LogEx -Message "Skipping AD FS endpoint probes - identity provider is not AD FS" -LogName $Logname -Level 'Info'
+        return
+    }
+
+    $FederationHost = $Script:FederationInfo.Hostname
+
+    Write-Host ""
+    Write-Host "Probing AD FS federation endpoints under SYSTEM context ($FederationHost)..." -ForegroundColor Cyan
+    Write-LogEx -Message "Probing AD FS federation endpoints ($FederationHost)" -LogName $Logname -Level 'Info'
+
+    # A completed TLS handshake does not prove these endpoints are published. The status codes
+    # below are the healthy responses to an unauthenticated GET: SOAP endpoints reject a plain
+    # GET, and windowstransport answers with a 401 challenge.
+    $AdfsPaths = @(
+        [PSCustomObject]@{ Path = '/adfs/probe'; Description = 'Proxy/load balancer health probe'; Healthy = @(200) },
+        [PSCustomObject]@{ Path = '/FederationMetadata/2007-06/FederationMetadata.xml'; Description = 'Federation metadata'; Healthy = @(200) },
+        [PSCustomObject]@{ Path = '/adfs/ls/?wa=wsignin1.0'; Description = 'Passive WS-Federation sign-in'; Healthy = @(200, 302) },
+        [PSCustomObject]@{ Path = '/adfs/services/trust/13/usernamemixed'; Description = 'WS-Trust username/password'; Healthy = @(400, 405, 415, 500) },
+        [PSCustomObject]@{ Path = '/adfs/services/trust/13/windowstransport'; Description = 'WS-Trust Windows Integrated'; Healthy = @(401, 400, 405, 415, 500) }
+    )
+
+    foreach ($Probe in $AdfsPaths) {
+        $Uri = "https://$FederationHost$($Probe.Path)"
+        $Result = Test-AdfsEndpointPath -Uri $Uri
+
+        if (-not $Result.Reached) {
+            $Status = 'Unreachable'
+            $Color = 'Red'
+            $Detail = Get-TruncatedText -Text $Result.Detail -MaxLength 70
+        }
+        elseif ($Result.StatusCode -eq 404) {
+            $Status = 'Not published'
+            $Color = 'Yellow'
+            $Detail = 'HTTP 404 - endpoint is not published on this AD FS/WAP server'
+        }
+        elseif ($Result.StatusCode -eq 503) {
+            $Status = 'Unavailable'
+            $Color = 'Red'
+            $Detail = 'HTTP 503 - AD FS service unavailable'
+        }
+        elseif ($Result.StatusCode -eq 407) {
+            $Status = 'Proxy auth required'
+            $Color = 'Red'
+            $Detail = 'HTTP 407 - proxy rejected the machine account before reaching AD FS'
+        }
+        elseif ($Probe.Healthy -contains $Result.StatusCode) {
+            $Status = 'Published'
+            $Color = 'Green'
+            $Detail = $null
+        }
+        else {
+            $Status = 'Unexpected response'
+            $Color = 'Yellow'
+            $Detail = "HTTP $($Result.StatusCode) was not an expected response"
+        }
+
+        [void]$Script:FederationResults.Add([PSCustomObject]@{
+            Hostname    = $FederationHost
+            Path        = $Probe.Path
+            Description = $Probe.Description
+            StatusCode  = $Result.StatusCode
+            Status      = $Status
+            Detail      = $Detail
+        })
+
+        $StatusText = if ($Result.StatusCode) { "HTTP $($Result.StatusCode)" } else { 'no response' }
+        Write-Host ("    [SYSTEM] {0} - {1} ({2})" -f $Probe.Path, $Status, $StatusText) -ForegroundColor $Color
+        Write-LogEx -Message "AD FS probe $($Probe.Path) => $Status ($StatusText)" -LogName $Logname -Level $(if ($Status -eq 'Published') { 'Success' } else { 'Warning' })
+    }
 }
 
 # Enhanced TLS connection testing with better error handling
@@ -769,6 +926,9 @@ function Test-Connectivity {
         }
     }
     
+    # Probe AD FS specific paths (only when the tenant is federated to AD FS)
+    Test-AdfsFederationEndpoints
+
     # Generate comprehensive summary
     Show-ConnectivitySummary
 }
@@ -969,6 +1129,53 @@ function Get-ConnectivitySummaryContent {
         Add-SummaryLine -Text '  Microsoft Entra device registration endpoints should be exempt from TLS inspection.' -Color 'Yellow'
     }
 
+    # ---------------- AD FS federation endpoints ----------------
+    if ($Script:FederationInfo) {
+        Add-SummaryLine
+        Add-SummaryLine -Text '--- FEDERATION (IDENTITY PROVIDER) ---' -Color 'White'
+        Add-SummaryLine -Text ("{0,-30}: {1}" -f 'Federation host', $Script:FederationInfo.Hostname)
+        Add-SummaryLine -Text ("{0,-30}: {1}" -f 'Identity provider type', $(if ($Script:FederationInfo.IsAdfs) { 'AD FS' } else { 'Third-party (non-AD FS)' }))
+
+        if (-not $Script:FederationInfo.IsAdfs) {
+            Add-SummaryLine -Text '  AD FS path probes skipped - endpoint paths differ per identity provider.' -Color 'Gray'
+            Add-SummaryLine -Text '  The federation host itself was still tested for TCP and TLS above.' -Color 'Gray'
+        }
+        elseif ($Script:FederationResults.Count -gt 0) {
+            Add-SummaryLine
+            Add-SummaryLine -Text '--- AD FS ENDPOINT PROBES (SYSTEM CONTEXT) ---' -Color 'White'
+
+            $FedRows = $Script:FederationResults | ForEach-Object {
+                [PSCustomObject][ordered]@{
+                    Path    = $_.Path
+                    Purpose = $_.Description
+                    HTTP    = if ($null -ne $_.StatusCode) { $_.StatusCode } else { '-' }
+                    Result  = $_.Status
+                    Detail  = Get-TruncatedText -Text $_.Detail -MaxLength 50
+                }
+            }
+
+            Add-SummaryTable -Rows $FedRows
+
+            $FedProblems = @($Script:FederationResults | Where-Object { $_.Status -ne 'Published' })
+            if ($FedProblems.Count -eq 0) {
+                Add-SummaryLine -Text '  All AD FS endpoints responded as expected from SYSTEM context.' -Color 'Green'
+            }
+            else {
+                Add-SummaryLine -Text '  Note: SOAP endpoints reject a plain GET, so 400/405/415/500 means published and healthy.' -Color 'Gray'
+                Add-SummaryLine -Text '        windowstransport answering 401 is expected - it proves the endpoint is published.' -Color 'Gray'
+
+                if (@($FedProblems | Where-Object { $_.Status -eq 'Proxy auth required' }).Count -gt 0) {
+                    Add-SummaryLine -Text '  [!] The proxy returned 407 to the machine account. An authenticated proxy that works' -Color 'Yellow'
+                    Add-SummaryLine -Text '      for users often rejects SYSTEM, which breaks device registration specifically.' -Color 'Yellow'
+                }
+                if (@($FedProblems | Where-Object { $_.Path -like '*windowstransport*' -and $_.Status -eq 'Not published' }).Count -gt 0) {
+                    Add-SummaryLine -Text '  [!] windowstransport is not published - Windows Integrated authentication to AD FS' -Color 'Yellow'
+                    Add-SummaryLine -Text '      will fail. This is expected through a Web Application Proxy, but not internally.' -Color 'Yellow'
+                }
+            }
+        }
+    }
+
     # ---------------- Endpoints requiring attention ----------------
     $ProblemHosts = New-Object System.Collections.ArrayList
     foreach ($Name in @($FailedPorts | Select-Object -ExpandProperty Hostname -Unique)) {
@@ -981,6 +1188,12 @@ function Get-ConnectivitySummaryContent {
         if ($HostSucceeded.Count -eq 0) {
             [void]$ProblemHosts.Add([PSCustomObject][ordered]@{ Hostname = $Name; Issue = 'No TLS version negotiated' })
         }
+    }
+    foreach ($FedIssue in @($Script:FederationResults | Where-Object { $_.Status -in @('Unreachable', 'Not published', 'Unavailable', 'Proxy auth required') })) {
+        [void]$ProblemHosts.Add([PSCustomObject][ordered]@{
+            Hostname = $FedIssue.Hostname
+            Issue    = "AD FS $($FedIssue.Path) - $($FedIssue.Status)"
+        })
     }
 
     Add-SummaryLine

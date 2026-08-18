@@ -36,4 +36,26 @@ Starting in v1.12 the analyzer prints a consolidated summary once all testing ha
 
 The summary covers the user-context run. The SYSTEM-context run produces the same summary in `SYSTEM-DevRegConAnalyzer.log`, so the two contexts can be compared side by side — differences between them usually point to proxy, certificate store, or network policy variations that only affect one context.
 
+# Federated Tenants (AD FS)
+
+When Home Realm Discovery reports the tenant as federated, the identity provider's hostname is added to the tested endpoint list and receives the same DNS, TCP, TLS, and certificate treatment as every other endpoint.
+
+If the identity provider is **AD FS** (detected from the `/adfs/` path layout in the `AuthURL`), the analyzer additionally probes the specific endpoints that federated sign-in and device registration depend on:
+
+| Path | Purpose |
+| --- | --- |
+| `/adfs/probe` | Proxy / load balancer health probe |
+| `/FederationMetadata/2007-06/FederationMetadata.xml` | Federation metadata |
+| `/adfs/ls/?wa=wsignin1.0` | Passive WS-Federation sign-in |
+| `/adfs/services/trust/13/usernamemixed` | WS-Trust username/password |
+| `/adfs/services/trust/13/windowstransport` | WS-Trust Windows Integrated authentication |
+
+This matters because a successful TLS handshake to the AD FS host does not prove the individual endpoints are published — a server can complete a handshake while returning 404 for the endpoints that authentication actually uses.
+
+Results are interpreted rather than reported as raw status codes. The SOAP endpoints reject a plain `GET`, so `400`, `405`, `415`, and `500` all mean *published and healthy*; `windowstransport` answering `401` is likewise expected, because the challenge itself proves the endpoint is published. A `404` means the endpoint is not published, which is normal for `windowstransport` behind a Web Application Proxy but a problem internally. No credentials are ever sent to the identity provider.
+
+If the tenant is federated to a **third-party** identity provider (Okta, PingFederate, and similar), path probing is skipped because the endpoint layout differs per vendor. The federation host is still fully tested for DNS, TCP, TLS, and certificate issues.
+
+The same AD FS probes are repeated under the **SYSTEM context**. The main script hands the federation details to the component script through `FederationInfo.json` (written next to `IPs.json`), which lets the machine account be tested against the same endpoints. This matters because an authenticated proxy that works for a signed-in user frequently rejects the machine account with an HTTP 407 — a failure that breaks device registration while leaving user sign-in working. That case is called out explicitly in the SYSTEM summary.
+
 ![image](https://github.com/user-attachments/assets/425ad6e1-a1de-4f47-8a34-a3d7abae2ae9)
