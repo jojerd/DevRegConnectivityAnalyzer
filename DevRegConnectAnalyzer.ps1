@@ -43,6 +43,9 @@ SOFTWARE.
         8/18/2026 - 1.13 Runtime-discovered endpoints (tenant metadata / federation hosts) are now resolved non-critically,
                     so an unresolvable host is reported instead of aborting the run. Added AD FS specific endpoint path
                     probes for federated tenants. Removed a stale duplicate Get-USGov definition.
+        12/1/2026 - 1.14 Added iOS cross-device passkey registration/authentication endpoints (cable.auth.com,
+                    app-site-association.cdn-apple.com, app-site-association.networking.apple) with platform-specific
+                    caveats, and added Apple Inc. to expected TLS certificate issuers.
 
 .SYNOPSIS
 Automates the process for checking device registration and Windows Hello for Business connectivity to Entra. Its a best effort attempt to check everything from IP
@@ -498,7 +501,7 @@ function Test-TLSConnection {
         $ExpectedIssuers = @(
             "Microsoft Corporation", "DigiCert", "GlobalSign", "Entrust", "Sectigo",
             "Let's Encrypt", "Amazon", "GoDaddy", "Symantec", "VeriSign", "Thawte",
-            "Google Trust Services", "GTS"
+            "Google Trust Services", "GTS", "Apple Inc."
         )
         
         # Check for common SSL inspection indicators
@@ -1021,10 +1024,16 @@ $Script:CommercialEndpoints = @('login.microsoftonline.com', 'device.login.micro
 $Script:WindowsHelloEndpoints = @('account.live.com', 'aadcdn.msftauth.net', 'aadcdn.msauth.net')
 $Script:GovEndpoints = @('login.microsoftonline.us', 'device.login.microsoftonline.us', 'enterpriseregistration.microsoftonline.us')
 $Script:GovWindowsHelloEndpoints = @('fp-afd.azurefd.us', 'account.live.com', 'acctcdn.msauth.net', 'aadcdn.msauthimages.us')
-# Cross-device passkey (caBLE / FIDO2 hybrid transport) tunnel service endpoint.
-# Required for Android cross-device passkey authentication flows (QR-code / hybrid).
-# Reference: used by the caBLE / hybrid transport for cross-device FIDO2 sign-in.
-$Script:PasskeyEndpoints = @('cable.ua5v.com')
+# Cross-device passkey (caBLE / FIDO2 hybrid transport) and platform association endpoints.
+# Required for Android and iOS cross-device passkey registration and authentication flows (QR-code / hybrid).
+# Reference: https://learn.microsoft.com/en-us/entra/identity/authentication/how-to-register-passkey-authenticator
+$Script:PasskeyEndpointPlatforms = [ordered]@{
+    'cable.ua5v.com'                        = 'Android'
+    'cable.auth.com'                        = 'iOS'
+    'app-site-association.cdn-apple.com'    = 'iOS'
+    'app-site-association.networking.apple' = 'iOS'
+}
+$Script:PasskeyEndpoints = @($Script:PasskeyEndpointPlatforms.Keys)
 
 $Script:IPHashtable = @{}
 $Script:PortsClosed = @{}
@@ -1245,7 +1254,8 @@ function Get-Commercial {
             Add-EndpointToHashtable -Endpoint $PKEndpoint -IPAddresses $DNS -HashTable $Script:IPHashtable
         }
         else {
-            Write-LogEx -Message "  [!] $PKEndpoint unreachable via DNS - cross-device passkey sign-in from Android devices will NOT work." -LogName $LogName -Level 'Warning' -ToScreen
+            $Platform = $Script:PasskeyEndpointPlatforms[$PKEndpoint]
+            Write-LogEx -Message "  [!] $PKEndpoint unreachable via DNS - cross-device passkey registration/sign-in from $Platform devices will NOT work." -LogName $LogName -Level 'Warning' -ToScreen
         }
     }
 
@@ -1298,7 +1308,8 @@ function Get-USGov {
             Add-EndpointToHashtable -Endpoint $PKEndpoint -IPAddresses $DNS -HashTable $Script:IPHashtable
         }
         else {
-            Write-LogEx -Message "  [!] $PKEndpoint unreachable via DNS - cross-device passkey sign-in from Android devices will NOT work." -LogName $LogName -Level 'Warning' -ToScreen
+            $Platform = $Script:PasskeyEndpointPlatforms[$PKEndpoint]
+            Write-LogEx -Message "  [!] $PKEndpoint unreachable via DNS - cross-device passkey registration/sign-in from $Platform devices will NOT work." -LogName $LogName -Level 'Warning' -ToScreen
         }
     }
 
@@ -1738,6 +1749,20 @@ function Get-ConnectivitySummaryContent {
         Add-SummaryTable -Rows ($ProblemHosts | Sort-Object Hostname, Issue -Unique)
     }
 
+    # ---------------- Scenario caveats ----------------
+    foreach ($PKEndpoint in $Script:PasskeyEndpoints) {
+        $PKFailed = @($FailedPorts | Where-Object { $_.Hostname -eq $PKEndpoint }).Count -gt 0 -or
+                    @($DNSFailures | Where-Object { $_.Hostname -eq $PKEndpoint }).Count -gt 0
+        if ($PKFailed) {
+            $Platform = $Script:PasskeyEndpointPlatforms[$PKEndpoint]
+            Add-SummaryLine
+            Add-SummaryLine -Text "[CAVEAT] $PKEndpoint is blocked or unreachable." -Color 'Yellow'
+            Add-SummaryLine -Text "         Cross-device passkey (caBLE / FIDO2 hybrid transport) registration/sign-in from" -Color 'Yellow'
+            Add-SummaryLine -Text "         $Platform devices will NOT work until this endpoint is reachable over TCP 443." -Color 'Yellow'
+            Add-SummaryLine -Text "         Allow outbound HTTPS to $PKEndpoint (and bypass SSL/TLS inspection for it)." -Color 'Yellow'
+        }
+    }
+
     Add-SummaryLine
     Add-SummaryLine -Text $Divider -Color 'Cyan'
     Add-SummaryLine -Text 'Full per-endpoint detail remains in the log file listed above.' -Color 'Cyan'
@@ -1858,10 +1883,11 @@ function Test-Connectivity {
         # Emit caveats for specific endpoints that impact particular scenarios.
         foreach ($PKEndpoint in $Script:PasskeyEndpoints) {
             if ($Script:PortsClosed.ContainsKey($PKEndpoint)) {
+                $Platform = $Script:PasskeyEndpointPlatforms[$PKEndpoint]
                 Write-LogEx -Message "`n[CAVEAT] $PKEndpoint is blocked or unreachable." -LogName $LogName -Level 'Warning' -ToScreen
-                Write-LogEx -Message "         Cross-device passkey (caBLE / FIDO2 hybrid transport) sign-in from Android" -LogName $LogName -Level 'Warning' -ToScreen
+                Write-LogEx -Message "         Cross-device passkey (caBLE / FIDO2 hybrid transport) registration/sign-in from $Platform" -LogName $LogName -Level 'Warning' -ToScreen
                 Write-LogEx -Message "         devices will NOT work until this endpoint is reachable over TCP 443." -LogName $LogName -Level 'Warning' -ToScreen
-                Write-LogEx -Message "         Allow outbound HTTPS to cable.ua5v.com (and bypass SSL/TLS inspection for it)." -LogName $LogName -Level 'Warning' -ToScreen
+                Write-LogEx -Message "         Allow outbound HTTPS to $PKEndpoint (and bypass SSL/TLS inspection for it)." -LogName $LogName -Level 'Warning' -ToScreen
             }
         }
     }

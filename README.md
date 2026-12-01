@@ -16,11 +16,16 @@ The ServiceDevRegConAnalyzer.ps1 script will be called by this script to run und
 
 If closed ports are encounted, the script will log them to the screen as well as to the log file to easily provide you a list of IP addresses and the hostname they are associated with that were unreachable over port 443.
 
-# Cross-Device Passkey (caBLE) Endpoint
+# Cross-Device Passkey (caBLE) Endpoints
 
-Starting in v1.11 the analyzer also tests connectivity to `cable.ua5v.com` over TCP 443. This endpoint is the caBLE / FIDO2 hybrid transport tunnel service used by Android devices when signing in with a cross-device passkey (QR-code / "Use a device nearby" flow).
+Starting in v1.11 (Android) and v1.14 (iOS), the analyzer also tests connectivity over TCP 443 to the cross-device passkey (caBLE / FIDO2 hybrid transport) endpoints required for QR-code / "Use a device nearby" registration and authentication flows:
 
-If `cable.ua5v.com` is blocked by a firewall, proxy, or broken by SSL/TLS inspection, the script will flag it in the failed-endpoints summary with a caveat. When that endpoint is unreachable, cross-device passkey authentication initiated from an Android phone against a Windows / web sign-in will fail. To remediate, allow outbound HTTPS to `cable.ua5v.com` and bypass SSL/TLS inspection for it.
+| Platform | Endpoints |
+| --- | --- |
+| Android | `cable.ua5v.com` |
+| iOS | `cable.auth.com`, `app-site-association.cdn-apple.com`, `app-site-association.networking.apple` |
+
+If any of these endpoints are blocked by a firewall, proxy, or broken by SSL/TLS inspection, the script flags them in the failed-endpoints summary with a platform-specific caveat. To remediate, allow outbound HTTPS to these endpoints and exclude them from network proxies and SSL/TLS inspection.
 
 # End-of-Run Summary Report
 

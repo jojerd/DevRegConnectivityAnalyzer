@@ -37,6 +37,9 @@ SOFTWARE.
         8/18/2026 - 1.12 Added AD FS federation endpoint probing under SYSTEM context, using federation
                   details handed over from the main script via FederationInfo.json. Detects proxy 407
                   rejections of the machine account, a common device registration only failure.
+        12/1/2026 - 1.13 Added iOS cross-device passkey endpoint caveats (cable.auth.com,
+                  app-site-association.cdn-apple.com, app-site-association.networking.apple) in the
+                  SYSTEM summary and added Google Trust Services, GTS, and Apple Inc. to expected TLS issuers.
 
 .SYNOPSIS
 SYSTEM context connectivity analyzer for Microsoft Entra device registration endpoints.
@@ -631,8 +634,9 @@ function Test-TLSConnection {
         # SSL Inspection Detection (enhanced from main script)
         $SSLInspectionIndicators = @()
         $ExpectedIssuers = @(
-            "Microsoft Corporation", "DigiCert", "GlobalSign", "Entrust", "Sectigo", 
-            "Let's Encrypt", "Amazon", "GoDaddy", "Symantec", "VeriSign", "Thawte"
+            "Microsoft Corporation", "DigiCert", "GlobalSign", "Entrust", "Sectigo",
+            "Let's Encrypt", "Amazon", "GoDaddy", "Symantec", "VeriSign", "Thawte",
+            "Google Trust Services", "GTS", "Apple Inc."
         )
         
         if ($Certificate.Issuer -match "Zscaler|BlueCoat|Forcepoint|Palo Alto|SonicWall|Fortinet|Check Point|McAfee|Symantec ProxySG|Cisco|Barracuda") {
@@ -1207,13 +1211,22 @@ function Get-ConnectivitySummaryContent {
     }
 
     # ---------------- Scenario caveats ----------------
-    $CableFailed = @($FailedPorts | Where-Object { $_.Hostname -eq 'cable.ua5v.com' })
-    if ($CableFailed.Count -gt 0) {
-        Add-SummaryLine
-        Add-SummaryLine -Text '[CAVEAT] cable.ua5v.com is blocked or unreachable from SYSTEM context.' -Color 'Yellow'
-        Add-SummaryLine -Text '         Cross-device passkey (caBLE / FIDO2 hybrid transport) sign-in from' -Color 'Yellow'
-        Add-SummaryLine -Text '         Android devices will NOT work until this endpoint is reachable over TCP 443.' -Color 'Yellow'
-        Add-SummaryLine -Text '         Allow outbound HTTPS to cable.ua5v.com (and bypass SSL/TLS inspection for it).' -Color 'Yellow'
+    $PasskeyEndpointPlatforms = [ordered]@{
+        'cable.ua5v.com'                        = 'Android'
+        'cable.auth.com'                        = 'iOS'
+        'app-site-association.cdn-apple.com'    = 'iOS'
+        'app-site-association.networking.apple' = 'iOS'
+    }
+    foreach ($PKEndpoint in $PasskeyEndpointPlatforms.Keys) {
+        $PKFailed = @($FailedPorts | Where-Object { $_.Hostname -eq $PKEndpoint })
+        if ($PKFailed.Count -gt 0) {
+            $Platform = $PasskeyEndpointPlatforms[$PKEndpoint]
+            Add-SummaryLine
+            Add-SummaryLine -Text "[CAVEAT] $PKEndpoint is blocked or unreachable from SYSTEM context." -Color 'Yellow'
+            Add-SummaryLine -Text '         Cross-device passkey (caBLE / FIDO2 hybrid transport) registration/sign-in from' -Color 'Yellow'
+            Add-SummaryLine -Text "         $Platform devices will NOT work until this endpoint is reachable over TCP 443." -Color 'Yellow'
+            Add-SummaryLine -Text "         Allow outbound HTTPS to $PKEndpoint (and bypass SSL/TLS inspection for it)." -Color 'Yellow'
+        }
     }
 
     # ---------------- Analysis notes ----------------
